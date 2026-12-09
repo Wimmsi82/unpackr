@@ -12,6 +12,8 @@ permissions:
 
 jobs:
   test:
+    # Tags testet der Release-Job selbst. So braucht ein Release nur einen knappen macOS-Runner statt zwei.
+    if: github.ref_type != 'tag'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -20,7 +22,6 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
     runs-on: macos-15
     permissions:
       contents: write
@@ -33,6 +34,7 @@ jobs:
         run: |
           version="$(sed -nE 's/^version = "(.*)"/\1/p' Cargo.toml | head -1)"
           test "v$version" = "$GITHUB_REF_NAME"
+      - run: cargo test --release --locked
       - name: Build universal binary
         run: |
           cargo build --release --locked --target aarch64-apple-darwin
