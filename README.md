@@ -55,13 +55,14 @@ cargo test --release bench_extraction -- --ignored --nocapture
 
 ## Releasing
 
-Bump `version` in `Cargo.toml`, commit, then tag and push:
+Every release gets a new version number; tags are never moved. From a clean working tree:
 
 ```bash
-git tag v0.1.0 && git push origin main v0.1.0
+./release.sh          # 0.1.0 -> 0.1.1, runs tests, commits, tags and pushes
+./release.sh 0.2.0    # or set the version explicitly
 ```
 
-GitHub Actions runs the tests, builds a universal binary (Apple silicon and Intel), packs the DMG and
+GitHub Actions then builds a universal binary (Apple silicon and Intel), packs the DMG and
 publishes it as a GitHub release.
 
 ## Status
