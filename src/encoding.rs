@@ -1,15 +1,17 @@
-//! Zeichensätze für Dateinamen: Umwandlung über CoreFoundation und eine einfache Erkennung mit Konfidenzwert.
+//! Character sets for file names: conversion via CoreFoundation and a simple detection with a confidence value.
 
 use std::ffi::c_void;
 
-/// CoreFoundation-Kennung für UTF-8.
+/// CoreFoundation id for UTF-8.
 pub const UTF8: u32 = 0x0800_0100;
+/// CoreFoundation id for DOS Latin 1 (code page 850), typical for old Windows zips.
 const DOS_LATIN1: u32 = 0x0410;
+/// CoreFoundation id for Windows Latin 1 (code page 1252).
 const WINDOWS_LATIN1: u32 = 0x0500;
-// Häufige Sonderbuchstaben in deutschen, französischen, spanischen und italienischen Dateinamen.
+/// Common special letters in German, French, Spanish and Italian file names.
 const COMMON_LETTERS: &str = "äöüÄÖÜßéèêëàâáçñíìîïóòôúùûÉÈÀÇÑ";
 
-/// Wählbare Zeichensätze mit ihrer CoreFoundation-Kennung.
+/// Selectable character sets with their CoreFoundation ids.
 pub const ENCODINGS: [(u32, &str); 18] = [
     (UTF8, "Unicode (UTF-8)"),
     (WINDOWS_LATIN1, "Western European (Windows Latin 1)"),
@@ -31,6 +33,7 @@ pub const ENCODINGS: [(u32, &str); 18] = [
     (0x0940, "Korean (EUC)"),
 ];
 
+/// Mirror of CoreFoundation's `CFRange`.
 #[repr(C)]
 struct CFRange {
     location: isize,
@@ -60,49 +63,71 @@ extern "C" {
     fn CFRelease(object: *const c_void);
 }
 
-/// Wandelt Bytes im angegebenen Zeichensatz in Text. `None`, wenn die Bytes dort ungültig sind.
+/// Converts bytes in the given character set to text. `None` if the bytes are invalid there.
 pub fn decode(bytes: &[u8], encoding: u32) -> Option<String> {
     if encoding == UTF8 {
         return std::str::from_utf8(bytes).ok().map(str::to_string);
     }
     unsafe {
-        let string = CFStringCreateWithBytes(std::ptr::null(), bytes.as_ptr(), bytes.len() as isize, encoding, 0);
+        let string = CFStringCreateWithBytes(std::ptr::null(), bytes.as_ptr(), bytes.len().cast_signed(), encoding, 0);
         if string.is_null() {
             return None;
         }
-        let range = CFRange { location: 0, length: CFStringGetLength(string) };
-        // Ein UTF-16-Zeichen braucht in UTF-8 höchstens drei Bytes.
-        let mut buffer = vec![0u8; range.length as usize * 3 + 1];
+        let range = CFRange {
+            location: 0,
+            length: CFStringGetLength(string),
+        };
+        // One UTF-16 unit needs at most three bytes in UTF-8.
+        let mut buffer = vec![0u8; range.length.cast_unsigned() * 3 + 1];
         let mut used: isize = 0;
-        CFStringGetBytes(string, range, UTF8, b'?', 0, buffer.as_mut_ptr(), buffer.len() as isize, &mut used);
+        CFStringGetBytes(
+            string,
+            range,
+            UTF8,
+            b'?',
+            0,
+            buffer.as_mut_ptr(),
+            buffer.len().cast_signed(),
+            &raw mut used,
+        );
         CFRelease(string);
-        buffer.truncate(used as usize);
+        buffer.truncate(used.cast_unsigned());
         String::from_utf8(buffer).ok()
     }
 }
 
-/// Ergebnis der Erkennung: vermuteter Zeichensatz und Konfidenz von 0 bis 1.
+/// Detection result: guessed character set and confidence from 0 to 1.
 pub struct Detection {
     pub encoding: u32,
     pub confidence: f32,
 }
 
-/// Schätzt den Zeichensatz eines Dateinamens.
-/// Eigene Heuristik, keine Statistik über große Textmengen:
-/// gültiges UTF-8 gilt als sicher, sonst gewinnt der Zeichensatz, in dem die Sonderzeichen häufige Buchstaben ergeben.
+/// Guesses the character set of a file name.
+/// Own heuristic, no statistics over large texts: valid UTF-8 counts as certain,
+/// otherwise the set in which the special characters form common letters wins.
 pub fn detect(bytes: &[u8]) -> Detection {
     if std::str::from_utf8(bytes).is_ok() {
-        return Detection { encoding: UTF8, confidence: 1.0 };
+        return Detection {
+            encoding: UTF8,
+            confidence: 1.0,
+        };
     }
     let dos = letter_share(bytes, DOS_LATIN1);
     let windows = letter_share(bytes, WINDOWS_LATIN1);
-    let (encoding, best, other) = if dos >= windows { (DOS_LATIN1, dos, windows) } else { (WINDOWS_LATIN1, windows, dos) };
-    // Ergeben beide Zeichensätze ähnlich viele Buchstaben, ist die Wahl unsicher und der Nutzer soll entscheiden.
+    let (encoding, best, other) = if dos >= windows {
+        (DOS_LATIN1, dos, windows)
+    } else {
+        (WINDOWS_LATIN1, windows, dos)
+    };
+    // If both sets yield a similar share of letters the pick is unsure, so confidence is halved and stays below the default 80 percent threshold, and the user decides.
     let confidence = if best - other < 0.5 { 0.5 * best } else { 0.9 * best };
     Detection { encoding, confidence }
 }
 
-/// Anteil der Nicht-ASCII-Zeichen, die im Zeichensatz häufige Sonderbuchstaben sind.
+/// Share of non-ASCII characters that are common special letters in the character set.
+/// Returns 0 if the bytes do not decode or contain no non-ASCII characters.
+// File names have a handful of characters, so f32 loses no precision here.
+#[allow(clippy::cast_precision_loss)]
 fn letter_share(bytes: &[u8], encoding: u32) -> f32 {
     let Some(text) = decode(bytes, encoding) else {
         return 0.0;
@@ -111,18 +136,26 @@ fn letter_share(bytes: &[u8], encoding: u32) -> f32 {
     if special.is_empty() {
         return 0.0;
     }
-    special.iter().filter(|character| COMMON_LETTERS.contains(**character)).count() as f32 / special.len() as f32
+    special
+        .iter()
+        .filter(|character| COMMON_LETTERS.contains(**character))
+        .count() as f32
+        / special.len() as f32
 }
 
-/// Anzeigename eines Zeichensatzes.
+/// Display name of a character set, "Unknown" if it is not in [`ENCODINGS`].
 pub fn label(encoding: u32) -> &'static str {
-    ENCODINGS.iter().find(|(id, _)| *id == encoding).map(|(_, name)| *name).unwrap_or("Unknown")
+    ENCODINGS
+        .iter()
+        .find(|(id, _)| *id == encoding)
+        .map_or("Unknown", |(_, name)| *name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Pins that DOS Latin 1 umlauts are recognized with confidence of at least 0.8 and decode correctly.
     #[test]
     fn dos_umlauts_are_detected_with_high_confidence() {
         // "Übung.txt" in DOS Latin 1: Ü = 0x9A.
@@ -133,12 +166,14 @@ mod tests {
         assert_eq!(decode(&name, detection.encoding).as_deref(), Some("Übung.txt"));
     }
 
+    /// Pins that unrecognizable bytes stay below the 0.8 auto-accept threshold.
     #[test]
     fn unknown_bytes_stay_below_the_default_threshold() {
-        // Shift-JIS-Bytes ergeben in keinem der beiden Zeichensätze häufige Buchstaben.
+        // Shift-JIS bytes form common letters in neither of the two sets.
         assert!(detect(&[0x93, 0xFA, 0x96, 0x7B]).confidence < 0.8);
     }
 
+    /// Pins that valid UTF-8 is detected with full confidence.
     #[test]
     fn utf8_is_certain() {
         assert_eq!(detect("Größe.txt".as_bytes()).confidence, 1.0);

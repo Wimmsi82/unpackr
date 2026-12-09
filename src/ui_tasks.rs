@@ -1,4 +1,4 @@
-//! Reiter "Entpacken": Ablagefläche, Auftragsliste mit Fortschritt und die Rückfragen eines Auftrags.
+//! "Extract" tab: drop zone, job list with progress and the prompts of a job.
 
 use std::path::PathBuf;
 
@@ -9,29 +9,48 @@ use crate::encoding;
 use crate::placement;
 use crate::queue::{Answer, Job, JobState, Prompt};
 
+/// Edge length of the archive icon in a job row.
 const ICON_SIZE: f32 = 38.0;
+/// Height of a job's progress bar.
 const PROGRESS_HEIGHT: f32 = 6.0;
+/// Width of the password input in the password prompt.
 const PASSWORD_FIELD_WIDTH: f32 = 220.0;
+/// Corner radius of the dashed-looking drop zone frame.
 const ZONE_RADIUS: f32 = 10.0;
+/// Line width of the drop zone frame.
 const ZONE_LINE_WIDTH: f32 = 1.5;
+/// Width of the seam line drawn across the box icon.
 const BOX_GAP_WIDTH: f32 = 3.0;
+/// Corner radius of the box and archive icons.
 const ICON_RADIUS: f32 = 6.0;
+/// Brand color of the icons.
 const ACCENT: Color32 = Color32::from_rgb(0xE8, 0xA3, 0x17);
 
-/// Was ein Klick in der Liste auslöst. Die Wirkung folgt nach dem Zeichnen, weil die Liste dabei geliehen ist.
+/// What a click in the list triggers. It takes effect after drawing, because the list is borrowed while drawing.
+/// This is how the UI talks to the background queue: widgets only record an action, `apply` forwards it to `Queue`.
 enum Action {
+    /// Cancel the running or waiting job with this id.
     Cancel(u64),
+    /// Remove the finished job with this id from the list.
     Remove(u64),
+    /// Show the extraction result in Finder.
     Reveal(PathBuf),
+    /// Answer the open prompt of the job with this id.
     Answer(u64, Answer),
+    /// Ask for a new destination folder, then answer the job's prompt with it.
     PickDestination(u64),
 }
 
+/// File name of the job's archive, empty if the path has none.
 fn file_name(job: &Job) -> String {
-    job.archive.file_name().unwrap_or_default().to_string_lossy().into_owned()
+    job.archive
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
 }
 
-/// Fußleiste mit Dateiauswahl und Aufräumen.
+/// Bottom bar with the file picker and "Remove Finished".
 pub fn bottom_bar(app: &mut App, context: &egui::Context) {
     egui::TopBottomPanel::bottom("task_actions").show(context, |ui| {
         ui.add_space(4.0);
@@ -41,7 +60,10 @@ pub fn bottom_bar(app: &mut App, context: &egui::Context) {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let any_finished = app.queue.jobs.iter().any(|job| !job.is_active());
-                if ui.add_enabled(any_finished, egui::Button::new("Remove Finished")).clicked() {
+                if ui
+                    .add_enabled(any_finished, egui::Button::new("Remove Finished"))
+                    .clicked()
+                {
                     app.queue.remove_finished();
                 }
             });
@@ -50,13 +72,15 @@ pub fn bottom_bar(app: &mut App, context: &egui::Context) {
     });
 }
 
-/// Zeichnet die Ablagefläche oder die Auftragsliste.
+/// Draws the drop zone when the list is empty, otherwise the job list. Collected actions run after drawing.
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.queue.jobs.is_empty() {
         drop_zone(ui);
         return;
     }
     let mut actions = Vec::new();
+    // Per-job input state (typed password, chosen encoding) lives in `app.inputs`, because egui redraws
+    // from scratch every frame and would otherwise lose it.
     egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
         for job in &app.queue.jobs {
             let input = app.inputs.entry(job.id).or_default();
@@ -75,6 +99,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// Runs one recorded action against the queue. Dropping the job also drops its prompt input.
 fn apply(app: &mut App, action: Action) {
     match action {
         Action::Cancel(id) => app.queue.cancel(id),
@@ -92,14 +117,23 @@ fn apply(app: &mut App, action: Action) {
     }
 }
 
+/// Empty-state hint: frame, box icon and caption. The drop itself is handled in `App::take_dropped_files`.
 fn drop_zone(ui: &mut egui::Ui) {
     let area = ui.available_rect_before_wrap().shrink(12.0);
     let weak = ui.visuals().weak_text_color();
-    ui.painter().rect_stroke(area, ZONE_RADIUS, Stroke::new(ZONE_LINE_WIDTH, weak), StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        area,
+        ZONE_RADIUS,
+        Stroke::new(ZONE_LINE_WIDTH, weak),
+        StrokeKind::Inside,
+    );
     let center = area.center();
     let box_rect = egui::Rect::from_center_size(center - egui::vec2(0.0, 34.0), egui::vec2(56.0, 44.0));
     ui.painter().rect_filled(box_rect, ICON_RADIUS, ACCENT);
-    ui.painter().line_segment([box_rect.center_top(), box_rect.center_bottom()], Stroke::new(BOX_GAP_WIDTH, ui.visuals().panel_fill));
+    ui.painter().line_segment(
+        [box_rect.center_top(), box_rect.center_bottom()],
+        Stroke::new(BOX_GAP_WIDTH, ui.visuals().panel_fill),
+    );
     let text_color = ui.visuals().text_color();
     ui.painter().text(
         center + egui::vec2(0.0, 14.0),
@@ -118,14 +152,27 @@ fn drop_zone(ui: &mut egui::Ui) {
     ui.allocate_rect(area, Sense::hover());
 }
 
+/// Square icon with the archive's extension (at most four characters).
 fn icon(ui: &mut egui::Ui, job: &Job) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(ICON_SIZE, ICON_SIZE), Sense::hover());
     ui.painter().rect_filled(rect, ICON_RADIUS, ACCENT);
-    let extension = job.archive.extension().unwrap_or_default().to_string_lossy().to_uppercase();
+    let extension = job
+        .archive
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_uppercase();
     let short: String = extension.chars().take(4).collect();
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, short, FontId::proportional(11.0), Color32::WHITE);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        short,
+        FontId::proportional(11.0),
+        Color32::WHITE,
+    );
 }
 
+/// One job: icon, name, status line, progress bar while running, and the buttons on the right.
 fn job_row(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         icon(ui, job);
@@ -142,6 +189,7 @@ fn job_row(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) {
     });
 }
 
+/// Buttons on the right of a row: "Cancel" while active, otherwise remove and, on success, "Show in Finder".
 fn row_buttons(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) {
     if job.is_active() {
         if ui.button("Cancel").clicked() {
@@ -159,6 +207,7 @@ fn row_buttons(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) {
     }
 }
 
+/// One-line status text; errors in the error color and wrapped, everything else greyed and truncated.
 fn status_line(ui: &mut egui::Ui, job: &Job) {
     let weak = ui.visuals().weak_text_color();
     let error = ui.visuals().error_fg_color;
@@ -166,13 +215,16 @@ fn status_line(ui: &mut egui::Ui, job: &Job) {
         JobState::Waiting => ("Waiting …".to_string(), weak),
         JobState::Running if job.current_item.is_empty() => ("Preparing to extract …".to_string(), weak),
         JobState::Running => (format!("Extracting: {}", job.current_item), weak),
-        JobState::Done { path, had_errors: false } => (format!("Extracted to {}", path.display()), weak),
+        JobState::Done {
+            path,
+            had_errors: false,
+        } => (format!("Extracted to {}", path.display()), weak),
         JobState::Done { path, had_errors: true } => (format!("Extracted with errors to {}", path.display()), error),
         JobState::Failed(message) => (message.clone(), error),
         JobState::Cancelled => ("Cancelled".to_string(), weak),
     };
     let label = egui::Label::new(RichText::new(text).small().color(color));
-    // Fehlertexte müssen ganz lesbar sein, Pfade dürfen abgeschnitten werden.
+    // Error texts must stay fully readable, paths may be truncated.
     if matches!(job.state, JobState::Failed(_)) {
         ui.add(label.wrap());
     } else {
@@ -180,6 +232,7 @@ fn status_line(ui: &mut egui::Ui, job: &Job) {
     }
 }
 
+/// Dispatches to the prompt widget that matches the job's open question.
 fn prompt_area(ui: &mut egui::Ui, job: &Job, prompt: &Prompt, input: &mut PromptInput, actions: &mut Vec<Action>) {
     match prompt {
         Prompt::Password { wrong } => password_prompt(ui, job, *wrong, input, actions),
@@ -189,30 +242,42 @@ fn prompt_area(ui: &mut egui::Ui, job: &Job, prompt: &Prompt, input: &mut Prompt
     }
 }
 
+/// "Stop" button shared by all prompts.
 fn stop_button(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) {
     if ui.button("Stop").clicked() {
         actions.push(Action::Answer(job.id, Answer::Stop));
     }
 }
 
+/// Password prompt. Enter in the field confirms like "Continue"; the typed text is taken out of the input state on submit.
 fn password_prompt(ui: &mut egui::Ui, job: &Job, wrong: bool, input: &mut PromptInput, actions: &mut Vec<Action>) {
     ui.label(format!("Enter the password for “{}”.", file_name(job)));
     if wrong {
         ui.colored_label(ui.visuals().error_fg_color, "The password you entered is incorrect.");
     }
-    let field = egui::TextEdit::singleline(&mut input.password).password(true).desired_width(PASSWORD_FIELD_WIDTH);
+    let field = egui::TextEdit::singleline(&mut input.password)
+        .password(true)
+        .desired_width(PASSWORD_FIELD_WIDTH);
     let response = ui.add(field);
+    // egui reports Enter in a single-line field as losing focus, so check the key in the same frame.
     let confirmed = response.lost_focus() && ui.input(|state| state.key_pressed(egui::Key::Enter));
     ui.checkbox(&mut input.apply_to_all, "Apply to All Archives");
     ui.horizontal(|ui| {
         stop_button(ui, job, actions);
         if ui.button("Continue").clicked() || confirmed {
             let text = std::mem::take(&mut input.password);
-            actions.push(Action::Answer(job.id, Answer::Password { text, apply_to_all: input.apply_to_all }));
+            actions.push(Action::Answer(
+                job.id,
+                Answer::Password {
+                    text,
+                    apply_to_all: input.apply_to_all,
+                },
+            ));
         }
     });
 }
 
+/// Encoding prompt with a live preview of the file name sample decoded in the chosen encoding.
 fn encoding_prompt(ui: &mut egui::Ui, job: &Job, sample: &[u8], input: &mut PromptInput, actions: &mut Vec<Action>) {
     ui.label("Choose the character encoding of the file names in this archive.");
     egui::ComboBox::from_id_salt(("prompt_encoding", job.id))
@@ -232,6 +297,7 @@ fn encoding_prompt(ui: &mut egui::Ui, job: &Job, sample: &[u8], input: &mut Prom
     });
 }
 
+/// Prompt for a single failed entry: stop, continue, or continue for all later errors.
 fn error_prompt(ui: &mut egui::Ui, job: &Job, message: &str, actions: &mut Vec<Action>) {
     ui.add(egui::Label::new(message).wrap());
     ui.horizontal(|ui| {
@@ -245,6 +311,7 @@ fn error_prompt(ui: &mut egui::Ui, job: &Job, message: &str, actions: &mut Vec<A
     });
 }
 
+/// Prompt for a destination without write permission: stop, use the Desktop, or pick another folder.
 fn not_writable_prompt(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) {
     ui.label("This folder is not writable. The archive cannot be extracted here.");
     ui.horizontal(|ui| {

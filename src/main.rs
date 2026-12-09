@@ -1,5 +1,5 @@
-//! Unpackr: entpackt Archive vieler Formate.
-//! Start mit `--screenshot <datei.png>` speichert nach 120 Bildern ein Bildschirmfoto und beendet.
+//! Unpackr: extracts archives of many formats.
+//! Started with `--screenshot <file.png>` it saves a screenshot after 120 frames and exits.
 
 mod app;
 mod encoding;
@@ -21,19 +21,26 @@ use std::path::PathBuf;
 
 use eframe::egui;
 
+/// Window title, also used as the eframe app id.
 const WINDOW_TITLE: &str = "Unpackr";
-// Startgröße des Fensters und Mindestgröße, unter der die Aufgabenliste nicht mehr lesbar ist.
+// Initial window size and the minimum below which the task list becomes unreadable.
 const WINDOW_SIZE: [f32; 2] = [600.0, 411.0];
 const MIN_WINDOW_SIZE: [f32; 2] = [460.0, 292.0];
 
-/// Was auf der Kommandozeile stand.
+/// What was given on the command line.
 pub struct Arguments {
+    /// Target file for `--screenshot`; enables check mode.
     pub screenshot: Option<PathBuf>,
+    /// Every other argument, treated as an archive to extract.
     pub archives: Vec<PathBuf>,
 }
 
+/// Splits the command line into the `--screenshot` target and archive paths. A trailing `--screenshot` without value is ignored.
 fn parse_arguments() -> Arguments {
-    let mut arguments = Arguments { screenshot: None, archives: Vec::new() };
+    let mut arguments = Arguments {
+        screenshot: None,
+        archives: Vec::new(),
+    };
     let mut values = std::env::args_os().skip(1);
     while let Some(value) = values.next() {
         if value == "--screenshot" {
@@ -45,10 +52,11 @@ fn parse_arguments() -> Arguments {
     arguments
 }
 
-/// Öffnet das Fenster. Übergebene Dateien werden sofort eingereiht.
-/// Mit `--screenshot` nimmt das Fenster keinen Fokus, damit eine Prüfung die Arbeit am Mac nicht stört.
+/// Opens the window. Files passed in are queued immediately.
+/// With `--screenshot` the window takes no focus, so a check does not disturb work on the Mac.
 fn main() -> eframe::Result {
     libarchive::use_utf8_locale();
+    // Must be registered before the event loop starts, because macOS delivers Finder files during launch.
     finder_open::install();
     let arguments = parse_arguments();
     let checking = arguments.screenshot.is_some();
@@ -59,7 +67,10 @@ fn main() -> eframe::Result {
     if checking {
         viewport = viewport.with_active(false);
     }
-    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    let mut options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
     #[cfg(target_os = "macos")]
     if checking {
         options.event_loop_builder = Some(Box::new(|builder| {
@@ -67,5 +78,9 @@ fn main() -> eframe::Result {
             builder.with_activate_ignoring_other_apps(false);
         }));
     }
-    eframe::run_native(WINDOW_TITLE, options, Box::new(move |context| Ok(Box::new(app::App::new(context, arguments)))))
+    eframe::run_native(
+        WINDOW_TITLE,
+        options,
+        Box::new(move |context| Ok(Box::new(app::App::new(context, arguments)))),
+    )
 }

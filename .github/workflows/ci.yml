@@ -1,4 +1,4 @@
-# Tests bei jedem Push und Pull Request. Bei einem Tag v* zusätzlich Universal-DMG bauen und als Release hochladen.
+# Tests on every push and pull request. For a v* tag, also build the universal DMG and upload it as a release.
 name: CI
 
 on:
@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test:
-    # Tags testet der Release-Job selbst. So braucht ein Release nur einen knappen macOS-Runner statt zwei.
+    # The release job tests tags itself, so a release needs one scarce macOS runner, not two.
     if: github.ref_type != 'tag'
     runs-on: macos-15
     steps:
@@ -47,7 +47,7 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        # Gibt es das Release schon (etwa von Hand angelegt), wird nur das DMG ersetzt.
+        # If the release already exists (e.g. created by hand), only the DMG is replaced.
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" Unpackr-*.dmg --clobber

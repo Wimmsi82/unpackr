@@ -1,4 +1,4 @@
-//! Sichere Pfade beim Entpacken: kein Eintrag verlässt den Arbeitsordner, und Vorhandenes wird nie überschrieben.
+//! Safe paths during extraction: no entry leaves the work folder, and existing files are never overwritten.
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
@@ -6,47 +6,75 @@ use std::path::{Path, PathBuf};
 
 use crate::placement;
 
-// Finder legt in Zip-Archiven einen Schattenordner mit Metadaten an. Er ist kein Inhalt des Nutzers.
+// Finder adds a shadow folder with metadata to zip archives. It is not user content.
 const FINDER_METADATA_FOLDER: &str = "__MACOSX";
 
-/// Macht aus einem Archivnamen einen Pfad ohne `..`, ohne führenden Schrägstrich und ohne leere Teile.
+/// Turns an archive name into a relative path without `..`, leading slash or empty parts.
+/// Returns `None` if nothing is left or the entry belongs to Finder's `__MACOSX` metadata folder.
 pub fn sanitize(name: &str) -> Option<PathBuf> {
-    let parts: Vec<&str> = name.split('/').filter(|part| !matches!(*part, "" | "." | "..")).collect();
+    // Dropping `..` and the leading slash (instead of rejecting) keeps the result inside the work folder
+    // by construction; this is the first line of defense against path traversal.
+    let parts: Vec<&str> = name
+        .split('/')
+        .filter(|part| !matches!(*part, "" | "." | ".."))
+        .collect();
     if parts.is_empty() || parts[0] == FINDER_METADATA_FOLDER {
         return None;
     }
     Some(parts.iter().collect())
 }
 
-/// Legt alle Ordner eines Pfads an und stellt sicher, dass keiner davon ein Symlink oder eine Datei ist.
-/// Sonst könnte ein präpariertes Archiv über einen Symlink aus dem Arbeitsordner hinaus schreiben.
+/// Creates every folder of a path below `root` and makes sure none of them is a symlink or a file.
+/// Otherwise a crafted archive could write outside the work folder through a symlink.
+/// Returns the full path of the last folder.
 pub fn real_directory(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     let mut path = root.to_path_buf();
     for part in relative {
         path.push(part);
+        // `symlink_metadata` does not follow links, so a symlink shows up as "not a folder" and is refused.
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Err(io::Error::other(format!("{} is not a folder", path.display()))),
+            // Any lookup error is treated as "missing"; a real problem (permissions) then surfaces in `create_dir`.
             Err(_) => fs::create_dir(&path)?,
         }
     }
     Ok(path)
 }
 
-/// Zielpfad eines Eintrags. Die Ordner darüber werden angelegt und geprüft.
+/// Target path of an entry. The folders above it are created and checked.
 pub fn target_in_parent(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     let parent = real_directory(root, relative.parent().unwrap_or(Path::new("")))?;
     Ok(parent.join(relative.file_name().unwrap_or_default()))
 }
 
-/// Legt die Datei neu an. Ist der Name belegt, bekommt sie einen freien Namen.
+/// Path of an entry that must already exist below `root`, for example the source of a hardlink.
+/// Unlike [`target_in_parent`] nothing is created; every folder on the way must be a real folder.
+/// Returns `NotFound` if a folder is missing and an error if one of them is a symlink or a file.
+pub fn existing_in_parent(root: &Path, relative: &Path) -> io::Result<PathBuf> {
+    let mut path = root.to_path_buf();
+    for part in relative.parent().unwrap_or(Path::new("")) {
+        path.push(part);
+        // `symlink_metadata` does not follow links: a symlinked folder on the way is refused.
+        if !fs::symlink_metadata(&path)?.is_dir() {
+            return Err(io::Error::other(format!("{} is not a folder", path.display())));
+        }
+    }
+    Ok(path.join(relative.file_name().unwrap_or_default()))
+}
+
+/// Creates the file anew. If the name is taken, it gets a free name instead.
+/// Returns the open file and the path actually used.
 pub fn create_new_file(wanted: &Path) -> io::Result<(File, PathBuf)> {
     let mut options = OpenOptions::new();
+    // `create_new` maps to O_EXCL: it fails on an existing file and never follows a symlink at the last
+    // path component, so nothing is overwritten and no link can redirect the write.
     options.write(true).create_new(true);
     match options.open(wanted) {
         Ok(file) => Ok((file, wanted.to_path_buf())),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let path = placement::unique_path(wanted);
+            // Still O_EXCL: if the free name is taken in the meantime, this fails instead of overwriting.
             Ok((options.open(&path)?, path))
         }
         Err(error) => Err(error),
@@ -60,7 +88,7 @@ mod tests {
     #[test]
     fn sanitize_strips_escapes() {
         assert_eq!(sanitize("../../etc/passwd"), Some(PathBuf::from("etc/passwd")));
-        assert_eq!(sanitize("/abs/./datei"), Some(PathBuf::from("abs/datei")));
+        assert_eq!(sanitize("/abs/./file"), Some(PathBuf::from("abs/file")));
         assert_eq!(sanitize("__MACOSX/._bild.png"), None);
         assert_eq!(sanitize("../.."), None);
     }

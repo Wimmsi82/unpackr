@@ -1,19 +1,24 @@
-//! Formatliste und Regeln für Archivnamen und mehrteilige Archive.
+//! Format list and rules for archive names and multi-volume archives.
 
 use std::path::{Path, PathBuf};
 
-/// Ein Archivformat mit seinen Dateiendungen. `supported` sagt, ob Unpackr es entpackt.
+/// An archive format with its file extensions. `supported` says whether Unpackr can extract it.
 pub struct Format {
     pub name: &'static str,
     pub extensions: &'static [&'static str],
     pub supported: bool,
 }
 
+/// Builds a [`Format`] entry; `const` so [`FORMATS`] can be a constant table.
 const fn format(name: &'static str, extensions: &'static [&'static str], supported: bool) -> Format {
-    Format { name, extensions, supported }
+    Format {
+        name,
+        extensions,
+        supported,
+    }
 }
 
-/// Verbreitete Archivformate, gekürzt um reine Dubletten.
+/// Common archive formats, trimmed of pure duplicates. Unsupported ones are listed so the UI can say so.
 pub const FORMATS: [Format; 44] = [
     format("Zip Archive", &["zip", "zipx", "jar", "cbz"], true),
     format("RAR Archive", &["rar", "r00", "cbr"], true),
@@ -61,14 +66,24 @@ pub const FORMATS: [Format; 44] = [
     format("Nintendo DS ROM, SWF and PDF", &["nds", "swf", "pdf"], false),
 ];
 
-/// Endungen, die nur eine Kompression über einem Tar-Archiv ausdrücken.
-const TAR_WRAPPERS: [&str; 8] = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.z", ".tar.lzma", ".tar.bz", ".tar.zst", ".tar.lz"];
+/// Double extensions that only express a compression layer over a tar archive.
+const TAR_WRAPPERS: [&str; 8] = [
+    ".tar.gz",
+    ".tar.bz2",
+    ".tar.xz",
+    ".tar.z",
+    ".tar.lzma",
+    ".tar.bz",
+    ".tar.zst",
+    ".tar.lz",
+];
 
+/// File name of the path as a lossy string, empty if there is none.
 fn file_name_of(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-/// Zerlegt `name.part03.rar` in ("name", 3). `None`, wenn der Name nicht diesem Muster folgt.
+/// Splits `name.part03.rar` into ("name", 3). `None` if the name does not follow this pattern.
 fn split_rar_part(name: &str) -> Option<(&str, u32)> {
     let stem = name.get(..name.len().checked_sub(4)?)?;
     if !name[stem.len()..].eq_ignore_ascii_case(".rar") {
@@ -83,7 +98,7 @@ fn split_rar_part(name: &str) -> Option<(&str, u32)> {
     Some((&stem[..dot], digits.parse().ok()?))
 }
 
-/// Zerlegt `name.7z.001` in ("name.7z", 1). `None`, wenn die Endung nicht aus drei Ziffern besteht.
+/// Splits `name.7z.001` into ("name.7z", 1). `None` unless the extension is exactly three digits.
 fn split_numbered_part(name: &str) -> Option<(&str, u32)> {
     let dot = name.rfind('.')?;
     let digits = &name[dot + 1..];
@@ -93,7 +108,8 @@ fn split_numbered_part(name: &str) -> Option<(&str, u32)> {
     Some((&name[..dot], digits.parse().ok()?))
 }
 
-/// Name für den Ordner oder die Datei, die aus dem Archiv entsteht: Dateiname ohne Archivendung.
+/// Name for the folder or file created from the archive: the file name without its archive extension.
+/// Falls back to "Archive" if nothing is left.
 pub fn archive_base_name(path: &Path) -> String {
     let name = file_name_of(path);
     let lower = name.to_lowercase();
@@ -102,7 +118,7 @@ pub fn archive_base_name(path: &Path) -> String {
     } else if let Some(wrapper) = TAR_WRAPPERS.iter().find(|wrapper| lower.ends_with(**wrapper)) {
         &name[..name.len() - wrapper.len()]
     } else if let Some((stem, _)) = split_numbered_part(&name) {
-        // Aus "film.7z.001" wird "film", aus "video.mp4.001" wird "video.mp4".
+        // "film.7z.001" becomes "film", "video.mp4.001" becomes "video.mp4".
         match stem.rfind('.') {
             Some(dot) if is_archive_extension(&stem[dot + 1..]) => &stem[..dot],
             _ => stem,
@@ -113,26 +129,33 @@ pub fn archive_base_name(path: &Path) -> String {
             _ => name.as_str(),
         }
     };
-    if base.is_empty() { "Archive".to_string() } else { base.to_string() }
+    if base.is_empty() {
+        "Archive".to_string()
+    } else {
+        base.to_string()
+    }
 }
 
+/// True if the extension (any case) belongs to a known archive format.
 fn is_archive_extension(extension: &str) -> bool {
     let lower = extension.to_lowercase();
     FORMATS.iter().any(|format| format.extensions.contains(&lower.as_str()))
 }
 
-/// Sammelt aufeinanderfolgende Teile, solange die Dateien existieren.
+/// Collects consecutive volumes starting at `first`, as long as the files exist.
+// Bounded in practice: `take_while` stops at the first missing volume.
+#[allow(clippy::maybe_infinite_iter)]
 fn existing_sequence(first: u32, path_for: impl Fn(u32) -> PathBuf) -> Vec<PathBuf> {
     (first..).map(path_for).take_while(|path| path.is_file()).collect()
 }
 
-/// Alle Dateien eines mehrteiligen Archivs in Lesereihenfolge. Bei einem einteiligen Archiv nur der Pfad selbst.
+/// All files of a multi-volume archive in reading order. A single-volume archive yields just the path itself.
 pub fn volume_paths(path: &Path) -> Vec<PathBuf> {
     let name = file_name_of(path);
     let directory = path.parent().unwrap_or(Path::new("")).to_path_buf();
     let mut volumes = Vec::new();
     if let Some((stem, _)) = split_rar_part(&name) {
-        // Die Ziffernzahl schwankt je nach Packer: part1, part01 oder part001.
+        // The digit count varies by packer: part1, part01 or part001.
         for width in 1..=4 {
             volumes = existing_sequence(1, |number| directory.join(format!("{stem}.part{number:0width$}.rar")));
             if !volumes.is_empty() {
@@ -144,7 +167,9 @@ pub fn volume_paths(path: &Path) -> Vec<PathBuf> {
     } else if name.to_lowercase().ends_with(".rar") {
         let stem = &name[..name.len() - 4];
         volumes = vec![path.to_path_buf()];
-        volumes.extend(existing_sequence(0, |number| directory.join(format!("{stem}.r{number:02}"))));
+        volumes.extend(existing_sequence(0, |number| {
+            directory.join(format!("{stem}.r{number:02}"))
+        }));
     }
     if volumes.is_empty() {
         volumes.push(path.to_path_buf());
@@ -156,6 +181,7 @@ pub fn volume_paths(path: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    /// Pins how archive extensions, tar wrappers and split suffixes are stripped from a name.
     #[test]
     fn base_names_follow_archive_rules() {
         let cases = [

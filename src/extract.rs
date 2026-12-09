@@ -1,5 +1,5 @@
-//! Ablauf eines Entpack-Auftrags:
-//! Zielordner prüfen, entpacken, Ergebnis ablegen, Datum setzen, Papierkorb und Finder.
+//! Flow of an extraction job:
+//! check the destination, extract, place the result, set the date, then Trash and Finder.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -12,32 +12,37 @@ use crate::queue::{Answer, JobLink, Prompt};
 use crate::settings::{FolderDate, FolderMode, Settings};
 use crate::unpacker::{Summary, Unpacker};
 
-/// Ein Auftrag: welches Archiv, wohin, mit welchen Einstellungen.
+/// A job: which archive, where to, with which settings.
 pub struct ExtractRequest {
     pub archive: PathBuf,
     pub destination: PathBuf,
     pub settings: Settings,
 }
 
-/// Ergebnis eines erfolgreichen Auftrags.
+/// Result of a successful job.
 #[derive(Debug)]
 pub struct Outcome {
+    /// Where the extracted content ended up.
     pub path: PathBuf,
+    /// True if some entries were skipped after errors.
     pub had_errors: bool,
 }
 
-/// Warum ein Auftrag kein Ergebnis hat.
+/// Why a job has no result.
 #[derive(Debug)]
 pub enum ExtractError {
+    /// The user cancelled, or declined a prompt that was required to continue.
     Cancelled,
+    /// A failure with a message that is ready to show to the user.
     Failed(String),
 }
 
-fn failed(context: &str, error: std::io::Error) -> ExtractError {
+/// Wraps an I/O error with context into a user-facing `ExtractError::Failed`.
+fn failed(context: &str, error: &std::io::Error) -> ExtractError {
     ExtractError::Failed(format!("{context}: {error}"))
 }
 
-/// Entpackt ein Archiv vollständig. Liefert den Pfad des Ergebnisses oder den Grund des Scheiterns.
+/// Extracts an archive completely. Returns the path of the result, or the reason it failed.
 pub fn run(request: &ExtractRequest, link: &JobLink) -> Result<Outcome, ExtractError> {
     if link.cancelled() {
         return Err(ExtractError::Cancelled);
@@ -47,7 +52,7 @@ pub fn run(request: &ExtractRequest, link: &JobLink) -> Result<Outcome, ExtractE
     let settings = &request.settings;
     let use_temp = settings.folder_mode != FolderMode::Never;
     let work_dir = if use_temp {
-        placement::create_temp_dir(&destination).map_err(|error| failed("Could not create folder", error))?
+        placement::create_temp_dir(&destination).map_err(|error| failed("Could not create folder", &error))?
     } else {
         destination.clone()
     };
@@ -57,28 +62,33 @@ pub fn run(request: &ExtractRequest, link: &JobLink) -> Result<Outcome, ExtractE
         Ok(summary) if !summary.top_level.is_empty() => summary,
         other => {
             if use_temp {
-                // Halb Entpacktes im Zwischenordner soll nicht liegen bleiben.
+                // Do not leave half-extracted files behind in the temporary folder.
                 let _ = fs::remove_dir_all(&work_dir);
             }
-            return Err(other.err().unwrap_or(ExtractError::Failed("The archive contains no files.".to_string())));
+            return Err(other
+                .err()
+                .unwrap_or(ExtractError::Failed("The archive contains no files.".to_string())));
         }
     };
 
     let path = if use_temp {
         place_result(&destination, &work_dir, &summary, settings, &volumes[0])
-            .map_err(|error| failed("Could not place the result", error))?
+            .map_err(|error| failed("Could not place the result", &error))?
     } else {
         direct_result(&destination, &summary)
     };
     after_success(settings, &volumes, &path, summary.had_errors);
-    Ok(Outcome { path, had_errors: summary.had_errors })
+    Ok(Outcome {
+        path,
+        had_errors: summary.had_errors,
+    })
 }
 
-/// Fragt nach einem anderen Ordner, solange der Zielordner nicht beschreibbar ist.
+/// Asks for another folder as long as the destination is not writable. Returns the usable folder.
 fn writable_destination(requested: &Path, link: &JobLink) -> Result<PathBuf, ExtractError> {
     let mut destination = requested.to_path_buf();
     loop {
-        // Ein frisch gewählter Ordner kann noch fehlen. Scheitert das Anlegen, greift die Prüfung darunter.
+        // A freshly chosen folder may not exist yet. If creating it fails, the writability check below catches it.
         let _ = fs::create_dir_all(&destination);
         if placement::is_writable(&destination) {
             return Ok(destination);
@@ -93,7 +103,7 @@ fn writable_destination(requested: &Path, link: &JobLink) -> Result<PathBuf, Ext
     }
 }
 
-/// Verschiebt das Ergebnis aus dem Zwischenordner an seinen Platz und setzt das Datum.
+/// Moves the result from the temporary folder to its final place and sets the date. Returns the final path.
 fn place_result(
     destination: &Path,
     temp_dir: &Path,
@@ -107,11 +117,16 @@ fn place_result(
 
     if solo_item {
         let name = &summary.top_level[0];
+        // `unique_path` picks a free name so an existing item in the destination is never replaced.
         let target = placement::unique_path(&destination.join(name));
         fs::rename(temp_dir.join(name), &target)?;
         fs::remove_dir_all(temp_dir)?;
         if settings.change_date_of_items {
-            let time = if copy_date { archive_time } else { Some(SystemTime::now()) };
+            let time = if copy_date {
+                archive_time
+            } else {
+                Some(SystemTime::now())
+            };
             set_date(&target, time);
         }
         return Ok(target);
@@ -119,6 +134,7 @@ fn place_result(
 
     let target = placement::unique_path(&destination.join(formats::archive_base_name(archive)));
     fs::rename(temp_dir, &target)?;
+    // The result folder gets normal, fixed rights regardless of how the temporary folder was created.
     fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
     if copy_date {
         set_date(&target, archive_time);
@@ -126,6 +142,7 @@ fn place_result(
     Ok(target)
 }
 
+/// Sets the modification date; a failure is only logged because the extracted content is still fine.
 fn set_date(path: &Path, time: Option<SystemTime>) {
     let Some(time) = time else {
         return;
@@ -135,7 +152,7 @@ fn set_date(path: &Path, time: Option<SystemTime>) {
     }
 }
 
-/// Ergebnis ohne Zwischenordner: das einzige Objekt selbst, sonst der Zielordner.
+/// Result without a temporary folder: the single top-level item itself, otherwise the destination folder.
 fn direct_result(destination: &Path, summary: &Summary) -> PathBuf {
     match summary.top_level.as_slice() {
         [single] => destination.join(single),
@@ -143,7 +160,8 @@ fn direct_result(destination: &Path, summary: &Summary) -> PathBuf {
     }
 }
 
-/// Papierkorb und Finder nach dem Entpacken. Der Papierkorb greift nur ohne Fehler, damit kein Archiv mit unvollständig entpacktem Inhalt verloren geht.
+/// Trash and Finder after extraction. The Trash step only runs without errors so that no archive with
+/// incompletely extracted content is lost.
 fn after_success(settings: &Settings, volumes: &[PathBuf], result: &Path, had_errors: bool) {
     if settings.trash_archive && !had_errors {
         for volume in volumes {

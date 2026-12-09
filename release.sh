@@ -1,13 +1,13 @@
 #!/bin/bash
-# Zählt die Patch-Version in Cargo.toml hoch, committet, setzt den Tag und pusht.
-# Der Tag startet den Release-Workflow. Tags werden nie überschrieben, jede Auslieferung bekommt eine neue Nummer.
-# Aufruf: ./release.sh            (0.1.0 -> 0.1.1)
-#         ./release.sh 0.2.0      (feste Version)
+# Bumps the patch version in Cargo.toml, commits, tags and pushes.
+# The tag starts the release workflow. Tags are never overwritten; each release gets a new number.
+# Usage: ./release.sh            (0.1.0 -> 0.1.1)
+#         ./release.sh 0.2.0      (fixed version)
 set -euo pipefail
 
 cd "$(dirname "$0")"
 if [ -n "$(git status --porcelain)" ]; then
-  echo "Arbeitsbaum nicht sauber, erst committen." >&2
+  echo "Working tree not clean, commit first." >&2
   exit 1
 fi
 
@@ -19,11 +19,11 @@ else
   NEXT="$MAJOR.$MINOR.$((PATCH + 1))"
 fi
 if git rev-parse -q --verify "refs/tags/v$NEXT" >/dev/null; then
-  echo "Tag v$NEXT existiert schon." >&2
+  echo "Tag v$NEXT already exists." >&2
   exit 1
 fi
 
-# Nur die erste version-Zeile gehört zu [package], die übrigen stehen bei Abhängigkeiten.
+# Only the first version line belongs to [package]; the others sit under dependencies.
 sed -i '' -E "1,/^version = /s/^version = \".*\"/version = \"$NEXT\"/" Cargo.toml
 cargo update --offline -p unpackr --precise "$NEXT" >/dev/null 2>&1 || cargo build --release --offline >/dev/null
 cargo test --release --offline
@@ -32,4 +32,4 @@ git add Cargo.toml Cargo.lock
 git commit -m "Release v$NEXT"
 git tag "v$NEXT"
 git push origin HEAD "v$NEXT"
-echo "v$CURRENT -> v$NEXT gepusht. Release-Lauf: gh run list --limit 1"
+echo "v$CURRENT -> v$NEXT pushed. Release run: gh run list --limit 1"

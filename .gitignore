@@ -5,3 +5,5 @@
 /_intern
 /.claude
 /STATUS.md
+/CLAUDE.md
+__pycache__/

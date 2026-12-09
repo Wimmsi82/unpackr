@@ -34,7 +34,7 @@ Not yet supported: password-protected 7z and RAR, StuffIt, ACE, ARJ, and other l
 
 ## Build
 
-Requires Rust (stable) and macOS.
+Requires Rust (stable) and macOS. For a tour of the code, start with [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ```bash
 cargo test --release

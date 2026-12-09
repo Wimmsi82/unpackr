@@ -1,6 +1,6 @@
 #!/bin/bash
-# Baut Unpackr-<version>.dmg mit der App und einem Verweis auf /Programme zum Hineinziehen.
-# Aufruf: ./make-dmg.sh   (UNPACKR_BIN wird an make-app.sh durchgereicht)
+# Builds Unpackr-<version>.dmg with the app and an Applications shortcut to drag it onto.
+# Usage: ./make-dmg.sh   (UNPACKR_BIN is passed through to make-app.sh)
 set -euo pipefail
 
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -13,7 +13,7 @@ STAGE="$(mktemp -d "${TMPDIR:-/tmp}/unpackr-dmg.XXXXXX")"
 ditto Unpackr.app "$STAGE/Unpackr.app"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
-# hdiutil meldet auf CI-Rechnern gelegentlich "Resource busy". Drei Versuche fangen das ab.
+# hdiutil occasionally reports "Resource busy" on CI machines. Three attempts cover that.
 for attempt in 1 2 3; do
   hdiutil create -volname "Unpackr" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$DMG" && break
   [ "$attempt" = 3 ] && exit 1
@@ -21,4 +21,4 @@ for attempt in 1 2 3; do
 done
 rm -rf "$STAGE"
 hdiutil verify -quiet "$DMG"
-echo "Fertig: $DMG"
+echo "Done: $DMG"

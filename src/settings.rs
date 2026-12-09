@@ -1,11 +1,11 @@
-//! Einstellungen mit ihren Standardwerten und ihre Ablage als Textdatei
-//! mit einer Zeile `schlüssel=wert` je Einstellung.
+//! Settings with their defaults and their storage as a text file
+//! with one `key=value` line per setting.
 
 use std::path::PathBuf;
 
 use crate::placement;
 
-/// Wohin entpackt wird. Die Zahlen sind die gespeicherten Werte.
+/// Where files are extracted to. The numbers are the stored values and must not change.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DestinationMode {
     SameFolder = 1,
@@ -13,7 +13,7 @@ pub enum DestinationMode {
     AskEveryTime = 3,
 }
 
-/// Wann ein umschließender Ordner entsteht. Die Zahlen sind die gespeicherten Werte.
+/// When a wrapping folder is created around the extracted items. The numbers are the stored values and must not change.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FolderMode {
     OnlyIfMultiple = 1,
@@ -21,14 +21,14 @@ pub enum FolderMode {
     Never = 3,
 }
 
-/// Welches Datum der erzeugte Ordner bekommt. Die Zahlen sind die gespeicherten Werte.
+/// Which date the created folder gets. The numbers are the stored values and must not change.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FolderDate {
     Current = 1,
     Archive = 2,
 }
 
-/// Alle Einstellungen des Programms.
+/// All settings of the program.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub destination_mode: DestinationMode,
@@ -39,12 +39,14 @@ pub struct Settings {
     pub change_date_of_items: bool,
     pub trash_archive: bool,
     pub reveal_item: bool,
-    /// `None` bedeutet automatische Erkennung.
+    /// `None` means automatic detection.
     pub filename_encoding: Option<u32>,
+    /// Minimum detection confidence in percent; below it the user is asked.
     pub detection_threshold: u8,
 }
 
 impl Default for Settings {
+    /// The factory defaults, also used for every key missing from the file.
     fn default() -> Self {
         Settings {
             destination_mode: DestinationMode::SameFolder,
@@ -61,18 +63,21 @@ impl Default for Settings {
     }
 }
 
+/// Location of the settings file inside the user's Application Support folder.
 fn settings_file() -> PathBuf {
     placement::home_dir().join("Library/Application Support/Unpackr/settings.txt")
 }
 
-fn path_text(path: &Option<PathBuf>) -> String {
-    path.as_ref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default()
+/// Path as text for the file, empty if unset.
+fn path_text(path: Option<&PathBuf>) -> String {
+    path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 impl Settings {
-    /// Lädt die gespeicherten Einstellungen. Fehlt die Datei, gelten die Standardwerte.
+    /// Loads the saved settings. If the file is missing, the defaults apply.
     pub fn load() -> Settings {
         let mut settings = Settings::default();
+        // A missing or unreadable file is normal on first launch, so it silently falls back to defaults.
         let text = std::fs::read_to_string(settings_file()).unwrap_or_default();
         for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
             settings.apply(key, value);
@@ -80,7 +85,7 @@ impl Settings {
         settings
     }
 
-    /// Übernimmt eine Zeile der Datei. Unbekannte Schlüssel und unlesbare Werte lassen den Standard stehen.
+    /// Applies one line of the file. Unknown keys and unreadable values leave the current value in place.
     fn apply(&mut self, key: &str, value: &str) {
         let flag = value == "1";
         match key {
@@ -100,7 +105,13 @@ impl Settings {
                     _ => FolderMode::OnlyIfMultiple,
                 }
             }
-            "folder_date" => self.folder_date = if value == "2" { FolderDate::Archive } else { FolderDate::Current },
+            "folder_date" => {
+                self.folder_date = if value == "2" {
+                    FolderDate::Archive
+                } else {
+                    FolderDate::Current
+                }
+            }
             "change_date_of_items" => self.change_date_of_items = flag,
             "trash_archive" => self.trash_archive = flag,
             "reveal_item" => self.reveal_item = flag,
@@ -110,6 +121,7 @@ impl Settings {
         }
     }
 
+    /// Serializes all settings as `key=value` lines, the inverse of [`Settings::apply`].
     fn to_text(&self) -> String {
         let encoding = self.filename_encoding.map(|id| id.to_string()).unwrap_or_default();
         format!(
@@ -117,18 +129,18 @@ impl Settings {
              change_date_of_items={}\ntrash_archive={}\nreveal_item={}\nfilename_encoding={}\ndetection_threshold={}\n",
             self.destination_mode as u8,
             self.destination_path.display(),
-            path_text(&self.last_destination),
+            path_text(self.last_destination.as_ref()),
             self.folder_mode as u8,
             self.folder_date as u8,
-            self.change_date_of_items as u8,
-            self.trash_archive as u8,
-            self.reveal_item as u8,
+            u8::from(self.change_date_of_items),
+            u8::from(self.trash_archive),
+            u8::from(self.reveal_item),
             encoding,
             self.detection_threshold,
         )
     }
 
-    /// Speichert die Einstellungen. Ein Fehler landet auf der Konsole, das Programm läuft weiter.
+    /// Saves the settings. An error is printed to the console and the program keeps running.
     pub fn save(&self) {
         let path = settings_file();
         let written = path
@@ -146,6 +158,7 @@ impl Settings {
 mod tests {
     use super::*;
 
+    /// Pins that saving to text and loading it back yields identical settings.
     #[test]
     fn settings_survive_a_round_trip() {
         let original = Settings {

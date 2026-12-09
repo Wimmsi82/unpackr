@@ -2,6 +2,7 @@
 name = "unpackr"
 version = "0.1.1"
 edition = "2021"
+rust-version = "1.88"
 description = "A small, fast archive extractor for macOS"
 license = "MIT"
 readme = "README.md"
@@ -21,7 +22,7 @@ winit = { version = "0.30", default-features = false }
 [profile.dev]
 opt-level = 2
 
-# Ein Codegen-Block und Link-Zeit-Optimierung machen das Programm kleiner und etwas schneller, der Bau dauert länger.
+# One codegen unit and LTO make the binary smaller and slightly faster, at the cost of build time.
 [profile.release]
 lto = true
 codegen-units = 1

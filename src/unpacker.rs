@@ -1,5 +1,5 @@
-//! Liest die Einträge eines Archivs und schreibt sie sicher in einen Arbeitsordner.
-//! Kein Eintrag darf den Arbeitsordner verlassen, und Vorhandenes wird nie überschrieben.
+//! Reads the entries of an archive and writes them safely into a work folder.
+//! No entry may leave the work folder, and existing files are never overwritten.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -21,64 +21,84 @@ use crate::queue::{Answer, JobLink, Prompt};
 use crate::safe_paths;
 use crate::settings::Settings;
 
-// Puffer für das Zusammenfügen geteilter Dateien und für das Schreiben entpackter Daten.
+// Buffer for joining split files and for writing extracted data.
 const COPY_BUFFER_SIZE: usize = 1024 * 1024;
-// Der Eigentümer muss Entpacktes immer lesen und ändern können, auch wenn das Archiv engere Rechte nennt.
+// The owner must always be able to read and change extracted files, even if the archive stores narrower rights.
 const OWNER_ACCESS: u32 = 0o600;
+// Keeps only the rwx bits and drops setuid, setgid and sticky from the archive.
 const PERMISSION_MASK: u32 = 0o777;
 
-/// Was beim Entpacken herauskam.
+/// What came out of an extraction.
 pub struct Summary {
-    /// Namen der Objekte auf oberster Ebene, in der Reihenfolge ihres Auftretens.
+    /// Names of the top-level items, in order of appearance.
     pub top_level: Vec<String>,
+    /// True if some entries failed and were skipped.
     pub had_errors: bool,
 }
 
-/// Entpackt ein Archiv in einen Arbeitsordner.
+/// Extracts one archive into a work folder.
 pub struct Unpacker<'a> {
     root: &'a Path,
     settings: &'a Settings,
     volumes: &'a [PathBuf],
     rename_conflicts: bool,
     top_level: Vec<String>,
+    // Original top-level name to the name actually used on disk (differs when a name was taken).
     renamed: HashMap<String, String>,
+    // Character set the user picked in a prompt, reused for the rest of the archive.
     chosen_encoding: Option<u32>,
+    // Set by "apply to all" on an entry error prompt.
     ignore_errors: bool,
     had_errors: bool,
+    // macOS quarantine value of the archive, copied to every extracted file.
     quarantine: Option<Vec<u8>>,
     archive_size: u64,
+    // Folder dates are applied at the very end, see `apply_directory_times`.
     directory_times: Vec<(PathBuf, SystemTime)>,
 }
 
-fn password_provider<'a>(link: &'a JobLink, refused: Rc<Cell<bool>>) -> PasswordProvider<'a> {
+/// Builds the password callback for libarchive. It asks the user through `link`; `refused` is set when the
+/// user declines, so the caller can tell a cancel apart from a real read error.
+fn password_provider(link: &JobLink, refused: Rc<Cell<bool>>) -> PasswordProvider<'_> {
     let mut attempts = 0u32;
     Box::new(move || {
+        // libarchive calls back again after a wrong password, so every call after the first is a retry.
         let wrong = attempts > 0;
         attempts += 1;
-        match link.ask(Prompt::Password { wrong }) {
-            Answer::Password { text, apply_to_all } => {
-                if apply_to_all {
-                    link.remember_password(text.clone());
-                }
-                Some(text)
+        if let Answer::Password { text, apply_to_all } = link.ask(Prompt::Password { wrong }) {
+            if apply_to_all {
+                link.remember_password(text.clone());
             }
-            _ => {
-                refused.set(true);
-                None
-            }
+            Some(text)
+        } else {
+            refused.set(true);
+            None
         }
     })
 }
 
+/// True if a libarchive message reports encryption that cannot be handled by a passphrase,
+/// for example encrypted headers or an unsupported cipher.
 fn unsupported_encryption(message: &str) -> bool {
     let lower = message.to_lowercase();
     lower.contains("encrypt") && !lower.contains("passphrase")
 }
 
+/// Progress as a fraction of `total`; a zero total counts as 1 to avoid dividing by zero.
+#[allow(clippy::cast_precision_loss)] // progress display only; f32 precision is plenty
+fn progress_fraction(done: u64, total: u64) -> f32 {
+    done as f32 / total.max(1) as f32
+}
+
 impl<'a> Unpacker<'a> {
-    /// `rename_conflicts` gilt für das Entpacken direkt in den Zielordner: belegte Namen weichen aus.
+    /// Creates an unpacker for `volumes` writing into `root`. `rename_conflicts` is for extracting directly
+    /// into the destination folder: taken names are avoided by renaming the new item.
     pub fn new(root: &'a Path, settings: &'a Settings, volumes: &'a [PathBuf], rename_conflicts: bool) -> Self {
-        let archive_size = volumes.iter().filter_map(|path| fs::metadata(path).ok()).map(|metadata| metadata.len()).sum();
+        let archive_size = volumes
+            .iter()
+            .filter_map(|path| fs::metadata(path).ok())
+            .map(|metadata| metadata.len())
+            .sum();
         Unpacker {
             root,
             settings,
@@ -95,7 +115,8 @@ impl<'a> Unpacker<'a> {
         }
     }
 
-    /// Entpackt alle Einträge. Rückfragen (Passwort, Zeichensatz, Fehler) laufen über `link`.
+    /// Extracts all entries. Prompts (password, character set, errors) go through `link`.
+    /// Returns the summary, or `Cancelled` / `Failed` if the job cannot continue.
     pub fn unpack(mut self, link: &JobLink) -> Result<Summary, ExtractError> {
         let refused = Rc::new(Cell::new(false));
         let remembered = link.remembered_password();
@@ -110,9 +131,11 @@ impl<'a> Unpacker<'a> {
             let entry = match reader.next_entry() {
                 Ok(Some(entry)) => entry,
                 Ok(None) => break,
+                // After the user declined the password, libarchive reports a read error; treat it as a cancel.
                 Err(_) if refused.get() => return Err(ExtractError::Cancelled),
                 Err(message) => return Err(self.fatal(&message, first)),
             };
+            // Only the first entry decides these cases: a plain file is no archive, a plain split is joined.
             if first && self.is_plain_file(&reader) {
                 return Err(self.fatal("unrecognized archive format", true));
             }
@@ -133,13 +156,23 @@ impl<'a> Unpacker<'a> {
             }
         }
         self.apply_directory_times();
-        Ok(Summary { top_level: self.top_level, had_errors: self.had_errors })
+        Ok(Summary {
+            top_level: self.top_level,
+            had_errors: self.had_errors,
+        })
     }
 
+    /// File name of the first volume, for messages.
     fn archive_name(&self) -> String {
-        self.volumes[0].file_name().unwrap_or_default().to_string_lossy().into_owned()
+        self.volumes[0]
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
     }
 
+    /// Turns a libarchive message into a user-facing `Failed` error. `while_opening` selects the wording
+    /// for archives that cannot be read at all.
     fn fatal(&self, message: &str, while_opening: bool) -> ExtractError {
         let name = self.archive_name();
         let text = if unsupported_encryption(message) {
@@ -152,18 +185,18 @@ impl<'a> Unpacker<'a> {
         ExtractError::Failed(text)
     }
 
-    /// Eine einzelne, unkomprimierte Datei ist kein Archiv. Ausnahme: geteilte Dateien, die nur zusammengefügt werden.
+    /// A single, uncompressed file is not an archive. Split files are the exception: they are only joined.
     fn is_plain_file(&self, reader: &ArchiveReader) -> bool {
         reader.is_raw() && !reader.is_compressed() && self.volumes.len() == 1
     }
 
-    /// Mehrere Teile ohne Archivformat und ohne Kompression sind eine geteilte Datei.
+    /// Several volumes without an archive format and without compression are a split file.
     fn is_plain_split(&self, reader: &ArchiveReader) -> bool {
         reader.is_raw() && !reader.is_compressed() && self.volumes.len() > 1
     }
 
-    /// Fügt die Teile einer geteilten Datei der Reihe nach zusammen.
-    /// Das läuft bewusst an libarchive vorbei: dort kam der Inhalt kleiner Teile doppelt an.
+    /// Joins the volumes of a split file in order.
+    /// This deliberately bypasses libarchive: there, the content of small volumes arrived twice.
     fn join_volumes(mut self, link: &JobLink) -> Result<Summary, ExtractError> {
         let name = formats::archive_base_name(&self.volumes[0]);
         let relative = self.map_top_level(Path::new(&name));
@@ -172,9 +205,13 @@ impl<'a> Unpacker<'a> {
             return Err(ExtractError::Cancelled);
         }
         joined.map_err(|error| self.fatal(&error.to_string(), false))?;
-        Ok(Summary { top_level: self.top_level, had_errors: false })
+        Ok(Summary {
+            top_level: self.top_level,
+            had_errors: false,
+        })
     }
 
+    /// Appends every volume to a new file at `relative`. On cancel the partial file is removed.
     fn copy_volumes(&self, relative: &Path, link: &JobLink) -> io::Result<()> {
         let (mut file, path) = safe_paths::create_new_file(&safe_paths::target_in_parent(self.root, relative)?)?;
         let mut buffer = vec![0u8; COPY_BUFFER_SIZE];
@@ -187,12 +224,16 @@ impl<'a> Unpacker<'a> {
                     break;
                 }
                 if link.cancelled() {
+                    // Close the handle first, then delete: a partial file would look like a complete one.
                     drop(file);
                     return fs::remove_file(&path);
                 }
                 file.write_all(&buffer[..count])?;
                 written += count as u64;
-                link.report(written as f32 / self.archive_size.max(1) as f32, &relative.to_string_lossy());
+                link.report(
+                    progress_fraction(written, self.archive_size),
+                    &relative.to_string_lossy(),
+                );
             }
         }
         if let Some(value) = &self.quarantine {
@@ -201,31 +242,34 @@ impl<'a> Unpacker<'a> {
         Ok(())
     }
 
+    /// Extraction progress as a fraction of the total archive size.
     fn fraction(&self, reader: &ArchiveReader) -> f32 {
-        reader.consumed_bytes() as f32 / self.archive_size.max(1) as f32
+        progress_fraction(reader.consumed_bytes(), self.archive_size)
     }
 
-    /// Zielpfad eines Eintrags relativ zum Arbeitsordner. `None` für Einträge, die übersprungen werden.
+    /// Target path of an entry relative to the work folder. `None` for entries that are skipped.
     fn target_path(
         &mut self,
         entry: &EntryInfo,
         reader: &ArchiveReader,
         link: &JobLink,
     ) -> Result<Option<PathBuf>, ExtractError> {
-        // Komprimierte Einzeldateien haben keinen Namen im Archiv. Er ergibt sich aus dem Dateinamen des Archivs.
+        // Compressed single files have no name inside the archive. It comes from the archive's file name.
         let name = if reader.is_raw() {
             formats::archive_base_name(&self.volumes[0])
         } else {
             self.decode_name(&entry.raw_path, link)?
         };
+        // Sanitizing strips `..` and absolute prefixes, so the path cannot point outside the work folder.
         let Some(relative) = safe_paths::sanitize(&name) else {
             return Ok(None);
         };
         Ok(Some(self.map_top_level(&relative)))
     }
 
-    /// Wählt den Zeichensatz: fest eingestellt, sicher erkannt oder nachgefragt.
+    /// Decodes an entry name: with the fixed character set, with a confidently detected one, or after asking.
     fn decode_name(&mut self, raw: &[u8], link: &JobLink) -> Result<String, ExtractError> {
+        // ASCII is identical in every supported character set, so no decision is needed.
         if raw.is_ascii() {
             return Ok(String::from_utf8_lossy(raw).into_owned());
         }
@@ -234,7 +278,7 @@ impl<'a> Unpacker<'a> {
             return Ok(text);
         }
         let detection = encoding::detect(raw);
-        let confident = detection.confidence * 100.0 >= self.settings.detection_threshold as f32;
+        let confident = detection.confidence * 100.0 >= f32::from(self.settings.detection_threshold);
         if let Some(text) = confident.then(|| encoding::decode(raw, detection.encoding)).flatten() {
             return Ok(text);
         }
@@ -247,27 +291,28 @@ impl<'a> Unpacker<'a> {
         }
     }
 
-    /// Merkt sich das oberste Objekt und weicht beim direkten Entpacken belegten Namen aus.
+    /// Records the top-level item and, when extracting directly, avoids taken names. Returns the path to use.
     fn map_top_level(&mut self, relative: &Path) -> PathBuf {
         let mut parts = relative.iter();
         let first = parts.next().unwrap_or_default().to_string_lossy().into_owned();
-        let mapped = match self.renamed.get(&first) {
-            Some(mapped) => mapped.clone(),
-            None => {
-                let mapped = if self.rename_conflicts {
-                    let free = placement::unique_path(&self.root.join(&first));
-                    free.file_name().unwrap_or_default().to_string_lossy().into_owned()
-                } else {
-                    first.clone()
-                };
-                self.renamed.insert(first, mapped.clone());
-                self.top_level.push(mapped.clone());
-                mapped
-            }
+        let mapped = if let Some(mapped) = self.renamed.get(&first) {
+            mapped.clone()
+        } else {
+            let mapped = if self.rename_conflicts {
+                // The first time a name appears, pick a free one and keep it for all later entries below it.
+                let free = placement::unique_path(&self.root.join(&first));
+                free.file_name().unwrap_or_default().to_string_lossy().into_owned()
+            } else {
+                first.clone()
+            };
+            self.renamed.insert(first, mapped.clone());
+            self.top_level.push(mapped.clone());
+            mapped
         };
         Path::new(&mapped).join(parts.as_path())
     }
 
+    /// Writes one entry to disk according to its kind. Errors are returned as text for the error prompt.
     fn write_entry(
         &mut self,
         reader: &mut ArchiveReader,
@@ -285,6 +330,7 @@ impl<'a> Unpacker<'a> {
         }
     }
 
+    /// Creates a folder and remembers its date for later.
     fn make_directory(&mut self, entry: &EntryInfo, relative: &Path) -> io::Result<()> {
         let path = safe_paths::real_directory(self.root, relative)?;
         if let Some(time) = entry_time(entry) {
@@ -293,6 +339,7 @@ impl<'a> Unpacker<'a> {
         Ok(())
     }
 
+    /// Writes a regular file. On any failure the partial file is deleted.
     fn write_file(
         &mut self,
         reader: &mut ArchiveReader,
@@ -305,11 +352,15 @@ impl<'a> Unpacker<'a> {
         let mut output = io::BufWriter::with_capacity(COPY_BUFFER_SIZE, file);
         let item = relative.to_string_lossy();
         let copied = self.copy_blocks(reader, &mut output, &item, link);
-        let file = copied.and_then(|()| output.into_inner().map_err(|error| format!("Write failed: {}", error.error())));
+        let file = copied.and_then(|()| {
+            output
+                .into_inner()
+                .map_err(|error| format!("Write failed: {}", error.error()))
+        });
         let file = match file {
             Ok(file) => file,
             Err(message) => {
-                // Eine halbe Datei sieht aus wie eine ganze und wäre eine Falle.
+                // A half-written file looks like a complete one and would be a trap.
                 let _ = fs::remove_file(&path);
                 return Err(message);
             }
@@ -318,7 +369,7 @@ impl<'a> Unpacker<'a> {
         Ok(())
     }
 
-    /// Schreibt die Blöcke des aktuellen Eintrags an ihre Position. Lücken bleiben Nullen, die Länge stimmt am Ende.
+    /// Writes the blocks of the current entry at their positions. Gaps stay zeros and the final length is correct.
     fn copy_blocks(
         &self,
         reader: &mut ArchiveReader,
@@ -336,10 +387,11 @@ impl<'a> Unpacker<'a> {
                 Block::End(end) => break end,
                 Block::Data(block) => block,
             };
-            // Rückwärts springende Blöcke würden Geschriebenes still überschreiben. Das ist ein defektes Archiv.
+            // Blocks jumping backwards would silently overwrite data already written. That is a broken archive.
             if block.offset < position {
                 return Err("Invalid position in archive".to_string());
             }
+            // Sparse files skip over holes; seeking leaves them as zeros without writing them.
             if block.offset > position {
                 output.seek(SeekFrom::Start(block.offset)).map_err(failed)?;
             }
@@ -348,7 +400,7 @@ impl<'a> Unpacker<'a> {
             link.report(self.fraction(reader), item);
         };
         output.flush().map_err(failed)?;
-        // Endet eine dünn besetzte Datei mit einer Lücke, steht ihre Länge nur im Ende-Offset.
+        // If a sparse file ends in a hole, its length only exists in the end offset.
         let length = position.max(end);
         if output.get_ref().metadata().map_err(failed)?.len() < length {
             output.get_ref().set_len(length).map_err(failed)?;
@@ -356,7 +408,7 @@ impl<'a> Unpacker<'a> {
         Ok(())
     }
 
-    /// Datum, Quarantäne-Marke und Rechte. Scheitert eines davon, bleibt die Datei trotzdem brauchbar.
+    /// Applies date, quarantine mark and permissions. If one fails, the file is still usable, so errors are ignored.
     fn finish_file(&self, file: &File, entry: &EntryInfo) {
         if let Some(time) = entry_time(entry) {
             let _ = file.set_modified(time);
@@ -364,30 +416,49 @@ impl<'a> Unpacker<'a> {
         if let Some(value) = &self.quarantine {
             placement::apply_quarantine(file, value);
         }
+        // 0 means "not stored in the archive": keep the default rights then.
         if entry.permissions != 0 {
             let mode = (entry.permissions & PERMISSION_MASK) | OWNER_ACCESS;
             let _ = file.set_permissions(fs::Permissions::from_mode(mode));
         }
     }
 
+    /// Creates a symlink. The target is stored unchanged. Later entries cannot write through it: every path
+    /// the unpacker writes to or links from is resolved with `safe_paths`, which refuses symlinked folders.
     fn make_symlink(&mut self, entry: &EntryInfo, relative: &Path) -> io::Result<()> {
-        let target = entry.link_target.as_deref().ok_or_else(|| io::Error::other("Link without target"))?;
+        let target = entry
+            .link_target
+            .as_deref()
+            .ok_or_else(|| io::Error::other("Link without target"))?;
         let path = placement::unique_path(&safe_paths::target_in_parent(self.root, relative)?);
         std::os::unix::fs::symlink(OsStr::from_bytes(target), path)
     }
 
-    /// Harte Verweise zeigen auf eine schon entpackte Datei desselben Archivs.
+    /// Creates a hardlink. Hardlinks point to an already extracted file of the same archive.
     fn make_hardlink(&mut self, entry: &EntryInfo, relative: &Path) -> io::Result<()> {
-        let target = entry.link_target.as_deref().ok_or_else(|| io::Error::other("Link without target"))?;
-        let source = safe_paths::sanitize(&String::from_utf8_lossy(target))
-            .map(|path| self.root.join(self.map_top_level(&path)))
+        let target = entry
+            .link_target
+            .as_deref()
+            .ok_or_else(|| io::Error::other("Link without target"))?;
+        // The target is sanitized and mapped like any entry path, so `../` and absolute paths are refused.
+        let mapped = safe_paths::sanitize(&String::from_utf8_lossy(target))
+            .map(|path| self.map_top_level(&path))
             .ok_or_else(|| io::Error::other("Link points outside the archive"))?;
+        // `existing_in_parent` checks every folder on the way without creating any. A plain `join` would let an
+        // earlier symlink entry (`door -> ~/.ssh`) route the link to a file outside the work folder.
+        let source = safe_paths::existing_in_parent(self.root, &mapped)?;
+        // `symlink_metadata` does not follow the last component: a symlink is refused instead of being linked to.
         if !fs::symlink_metadata(&source)?.is_file() {
             return Err(io::Error::other("Link target is not a file"));
         }
-        fs::hard_link(source, placement::unique_path(&safe_paths::target_in_parent(self.root, relative)?))
+        fs::hard_link(
+            source,
+            placement::unique_path(&safe_paths::target_in_parent(self.root, relative)?),
+        )
     }
 
+    /// Handles a failed entry: unsupported encryption aborts the job; other errors are counted and, unless
+    /// "apply to all" was chosen, the user decides whether to continue.
     fn entry_failed(&mut self, relative: &Path, message: &str, link: &JobLink) -> Result<(), ExtractError> {
         if unsupported_encryption(message) {
             return Err(self.fatal(message, false));
@@ -410,14 +481,16 @@ impl<'a> Unpacker<'a> {
         }
     }
 
-    /// Ordner bekommen ihr Datum zum Schluss, weil jedes Schreiben darin es wieder ändert.
+    /// Folders get their date last, because every write inside them changes it again.
     fn apply_directory_times(&self) {
+        // Reverse order: children before parents, so setting a child's date cannot touch a parent's date again.
         for (path, time) in self.directory_times.iter().rev() {
             let _ = placement::set_modified(path, *time);
         }
     }
 }
 
+/// Modification time of an entry, or `None` if the archive stores none or a date before 1970.
 fn entry_time(entry: &EntryInfo) -> Option<SystemTime> {
     let seconds = u64::try_from(entry.modified?).ok()?;
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds))
