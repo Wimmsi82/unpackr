@@ -9,7 +9,7 @@
 	<key>CFBundleIconFile</key>
 	<string>Unpackr</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.unpackr</string>
+	<string>io.github.wimmsi82.unpackr</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>

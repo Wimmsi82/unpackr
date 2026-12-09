@@ -7,7 +7,7 @@ Drop an archive on the window (or use "Open With" in Finder) and Unpackr extract
 
 ## Install
 
-Download `Unpackr-<version>.dmg` from the [Releases](../../releases) page, open it and drag Unpackr into
+Download `Unpackr-<version>.dmg` from the [Releases](https://github.com/wimmsi82/unpackr/releases) page, open it and drag Unpackr into
 Applications. Works on Apple silicon and Intel Macs, macOS 11 or later.
 
 Unpackr is not notarized by Apple yet, so macOS blocks the first launch. Try to open it once, then
