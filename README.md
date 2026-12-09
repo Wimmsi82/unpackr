@@ -1,0 +1,73 @@
+<p align="center"><img src="docs/icon.png" width="128" alt="Unpackr icon"></p>
+
+# Unpackr
+
+A small, fast archive extractor for macOS, written in Rust.
+Drop an archive on the window (or use "Open With" in Finder) and Unpackr extracts it next to the original.
+
+## Install
+
+Download `Unpackr-<version>.dmg` from the [Releases](../../releases) page, open it and drag Unpackr into
+Applications. Works on Apple silicon and Intel Macs, macOS 11 or later.
+
+Unpackr is not notarized by Apple yet, so macOS blocks the first launch. Try to open it once, then
+open **System Settings → Privacy & Security** and click **Open Anyway**. Alternatively, in Terminal:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Unpackr.app
+```
+
+## Formats
+
+ZIP (including password-protected ZIP), 7z, TAR, TAR.GZ / TGZ, TAR.BZ2, TAR.XZ, GZ, BZ2, XZ, RAR, RAR5,
+CAB, ISO 9660, XAR, LHA/LZH, CPIO, AR, WARC, and split archives (`.001`, `.z01`, ...).
+Extraction is done by the libarchive that ships with macOS.
+
+Not yet supported: password-protected 7z and RAR, StuffIt, ACE, ARJ, and other legacy formats.
+
+## Safety
+
+- Entries can never escape the destination folder (`../`, absolute paths, symlink tricks).
+- Existing files are never overwritten; name clashes get a `-1`, `-2` suffix.
+- A partly written file is deleted instead of left behind.
+- The macOS quarantine flag of the archive is carried over to extracted files.
+
+## Build
+
+Requires Rust (stable) and macOS.
+
+```bash
+cargo test --release
+./make-app.sh        # builds Unpackr.app with an ad-hoc signature
+```
+
+Disk image with the app and an Applications shortcut:
+
+```bash
+./make-dmg.sh        # writes Unpackr-<version>.dmg
+```
+
+Benchmark (creates ~300 MB of test archives in the temp folder):
+
+```bash
+cargo test --release bench_extraction -- --ignored --nocapture
+```
+
+## Releasing
+
+Bump `version` in `Cargo.toml`, commit, then tag and push:
+
+```bash
+git tag v0.1.0 && git push origin main v0.1.0
+```
+
+GitHub Actions runs the tests, builds a universal binary (Apple silicon and Intel), packs the DMG and
+publishes it as a GitHub release.
+
+## Status
+
+macOS only for now. A Windows build is planned.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Unpackr links against the system libarchive (BSD 2-Clause).

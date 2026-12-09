@@ -1,0 +1,48 @@
+# Tests bei jedem Push und Pull Request. Bei einem Tag v* zusätzlich Universal-DMG bauen und als Release hochladen.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --locked
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Check tag matches Cargo.toml version
+        run: |
+          version="$(sed -nE 's/^version = "(.*)"/\1/p' Cargo.toml | head -1)"
+          test "v$version" = "$GITHUB_REF_NAME"
+      - name: Build universal binary
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          lipo -create -output target/unpackr-universal \
+            target/aarch64-apple-darwin/release/unpackr \
+            target/x86_64-apple-darwin/release/unpackr
+      - name: Build DMG
+        run: UNPACKR_BIN="$PWD/target/unpackr-universal" ./make-dmg.sh
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" Unpackr-*.dmg --title "Unpackr $GITHUB_REF_NAME" --generate-notes

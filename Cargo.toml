@@ -1,0 +1,28 @@
+[package]
+name = "unpackr"
+version = "0.1.0"
+edition = "2021"
+description = "A small, fast archive extractor for macOS"
+license = "MIT"
+readme = "README.md"
+categories = ["compression"]
+keywords = ["archive", "unzip", "extract", "macos", "libarchive"]
+publish = false
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = { version = "0.16", default-features = false }
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false }
+
+[profile.dev]
+opt-level = 2
+
+# Ein Codegen-Block und Link-Zeit-Optimierung machen das Programm kleiner und etwas schneller, der Bau dauert länger.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,7 @@
+/target
+/Unpackr.app
+*.dmg
+.DS_Store
+/_intern
+/.claude
+/STATUS.md
