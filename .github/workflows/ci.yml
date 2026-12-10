@@ -70,9 +70,12 @@ jobs:
           key: vcpkg-x64-windows-static-${{ hashFiles('vcpkg.json') }}
       - name: Install libarchive with vcpkg
         if: steps.vcpkg.outputs.cache-hit != 'true'
-        # The manifest baseline is usually newer than the vcpkg clone in the runner image.
+        # vcpkg reads the version database from its checked-out files, not from fetched git objects.
+        # The runner image ships an older checkout, so move it to the baseline the manifest pins.
         run: |
+          $baseline = (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
           git -C "$env:VCPKG_INSTALLATION_ROOT" fetch origin
+          git -C "$env:VCPKG_INSTALLATION_ROOT" checkout --detach $baseline
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows-static --x-install-root vcpkg_installed
       - name: Facts
         run: |
