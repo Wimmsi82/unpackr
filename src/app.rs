@@ -8,6 +8,7 @@ use eframe::egui;
 use crate::encoding;
 use crate::extract::ExtractRequest;
 use crate::queue::Queue;
+use crate::safety::ExpansionLimit;
 use crate::settings::{DestinationMode, Settings};
 use crate::{finder_open, ui_settings, ui_tasks, Arguments};
 
@@ -106,6 +107,7 @@ impl App {
                 archive,
                 destination,
                 settings: self.settings.clone(),
+                expansion_limit: ExpansionLimit::default(),
             });
         }
         self.tab = Tab::Tasks;

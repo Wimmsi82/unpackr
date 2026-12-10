@@ -12,16 +12,25 @@ const FINDER_METADATA_FOLDER: &str = "__MACOSX";
 /// Turns an archive name into a relative path without `..`, leading slash or empty parts.
 /// Returns `None` if nothing is left or the entry belongs to Finder's `__MACOSX` metadata folder.
 pub fn sanitize(name: &str) -> Option<PathBuf> {
-    // Dropping `..` and the leading slash (instead of rejecting) keeps the result inside the work folder
-    // by construction; this is the first line of defense against path traversal.
-    let parts: Vec<&str> = name
-        .split('/')
-        .filter(|part| !matches!(*part, "" | "." | ".."))
-        .collect();
+    let parts = clean_parts(name);
     if parts.is_empty() || parts[0] == FINDER_METADATA_FOLDER {
         return None;
     }
     Some(parts.iter().collect())
+}
+
+/// True if the name belongs to Finder's `__MACOSX` metadata folder, which `sanitize` skips on purpose.
+pub fn is_finder_metadata(name: &str) -> bool {
+    clean_parts(name).first() == Some(&FINDER_METADATA_FOLDER)
+}
+
+/// The parts of a name without `.`, `..` and empty parts.
+fn clean_parts(name: &str) -> Vec<&str> {
+    // Dropping `..` and the leading slash (instead of rejecting) keeps the result inside the work folder
+    // by construction; this is the first line of defense against path traversal.
+    name.split('/')
+        .filter(|part| !matches!(*part, "" | "." | ".."))
+        .collect()
 }
 
 /// Creates every folder of a path below `root` and makes sure none of them is a symlink or a file.
@@ -42,22 +51,18 @@ pub fn real_directory(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-/// Target path of an entry. The folders above it are created and checked.
-pub fn target_in_parent(root: &Path, relative: &Path) -> io::Result<PathBuf> {
-    let parent = real_directory(root, relative.parent().unwrap_or(Path::new("")))?;
-    Ok(parent.join(relative.file_name().unwrap_or_default()))
-}
-
 /// Path of an entry that must already exist below `root`, for example the source of a hardlink.
 /// Unlike [`target_in_parent`] nothing is created; every folder on the way must be a real folder.
-/// Returns `NotFound` if a folder is missing and an error if one of them is a symlink or a file.
+/// Returns `NotFound` if a folder is missing and `NotADirectory` if one of them is a symlink or a file, so
+/// callers can tell a refusal from a plain I/O error.
 pub fn existing_in_parent(root: &Path, relative: &Path) -> io::Result<PathBuf> {
     let mut path = root.to_path_buf();
     for part in relative.parent().unwrap_or(Path::new("")) {
         path.push(part);
         // `symlink_metadata` does not follow links: a symlinked folder on the way is refused.
         if !fs::symlink_metadata(&path)?.is_dir() {
-            return Err(io::Error::other(format!("{} is not a folder", path.display())));
+            let message = format!("{} is not a folder", path.display());
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, message));
         }
     }
     Ok(path.join(relative.file_name().unwrap_or_default()))

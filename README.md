@@ -25,12 +25,40 @@ Extraction is done by the libarchive that ships with macOS.
 
 Not yet supported: password-protected 7z and RAR, StuffIt, ACE, ARJ, and other legacy formats.
 
+## What makes it different
+
+Most extractors unpack and say "done". Unpackr also tells you what the archive tried to do.
+
+**Safety report.** Every finished job shows one line, for example:
+
+```
+1,204 items · nothing flagged
+12 items · 3 executables · 2 paths rewritten to stay inside · 1 link points outside
+```
+
+It counts what Unpackr saw while extracting:
+
+- paths with `../` or a leading `/` that were rewritten to stay inside the destination
+- symlinks that resolve to a place outside the extracted content (dangling links are judged by their text)
+- hard links that were refused because they pointed behind a symlink or at something that is not a file
+- device files, FIFOs and sockets that were skipped
+- files with an execute bit (informational)
+
+"Nothing flagged" means none of these counters fired. The report covers paths and links only. It is not a
+malware scan: Unpackr does not look into file contents.
+
+**Archive-bomb guard.** If the output grows past 1 GiB and past 100 times the size of the archive,
+Unpackr stops and asks before it continues, and asks again each time the output grows tenfold. Holes in
+sparse files count. An archive with more than a million entries triggers the same question.
+
 ## Safety
 
-- Entries can never escape the destination folder (`../`, absolute paths, symlink tricks).
+- Unpackr never writes outside the destination because of `../`, absolute paths, symlinks or hard links in
+  the archive. Tests pin each case. Symlinks that point outside are created as stored and reported.
 - Existing files are never overwritten; name clashes get a `-1`, `-2` suffix.
 - A partly written file is deleted instead of left behind.
 - The macOS quarantine flag of the archive is carried over to extracted files.
+- setuid, setgid and sticky bits from the archive are dropped.
 
 ## Build
 

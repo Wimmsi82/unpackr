@@ -8,6 +8,7 @@ use crate::app::{App, PromptInput};
 use crate::encoding;
 use crate::placement;
 use crate::queue::{Answer, Job, JobState, Prompt};
+use crate::safety::{human_size, ExpansionCause};
 
 /// Edge length of the archive icon in a job row.
 const ICON_SIZE: f32 = 38.0;
@@ -181,6 +182,7 @@ fn job_row(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) {
             ui.with_layout(Layout::top_down(Align::Min), |ui| {
                 ui.add(egui::Label::new(RichText::new(file_name(job)).strong()).truncate());
                 status_line(ui, job);
+                report_line(ui, job);
                 if matches!(job.state, JobState::Running) {
                     ui.add(egui::ProgressBar::new(job.fraction).desired_height(PROGRESS_HEIGHT));
                 }
@@ -232,6 +234,20 @@ fn status_line(ui: &mut egui::Ui, job: &Job) {
     }
 }
 
+/// Second small line of a finished job: what the archive tried to do. Warning color if anything was caught.
+fn report_line(ui: &mut egui::Ui, job: &Job) {
+    let (JobState::Done { .. }, Some(report)) = (&job.state, &job.report) else {
+        return;
+    };
+    let color = if report.findings() == 0 {
+        ui.visuals().weak_text_color()
+    } else {
+        ui.visuals().warn_fg_color
+    };
+    // Wrapped, not truncated: a warning that is cut off in the middle is worse than a taller row.
+    ui.add(egui::Label::new(RichText::new(report.summary()).small().color(color)).wrap());
+}
+
 /// Dispatches to the prompt widget that matches the job's open question.
 fn prompt_area(ui: &mut egui::Ui, job: &Job, prompt: &Prompt, input: &mut PromptInput, actions: &mut Vec<Action>) {
     match prompt {
@@ -239,6 +255,7 @@ fn prompt_area(ui: &mut egui::Ui, job: &Job, prompt: &Prompt, input: &mut Prompt
         Prompt::Encoding { sample } => encoding_prompt(ui, job, sample, input, actions),
         Prompt::EntryError { message } => error_prompt(ui, job, message, actions),
         Prompt::NotWritable => not_writable_prompt(ui, job, actions),
+        Prompt::LargeExpansion { .. } => expansion_prompt(ui, job, prompt, actions),
     }
 }
 
@@ -321,6 +338,36 @@ fn not_writable_prompt(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) 
         }
         if ui.button("Other Folder …").clicked() {
             actions.push(Action::PickDestination(job.id));
+        }
+    });
+}
+
+/// Prompt for a suspected archive bomb (huge output or a huge number of entries): stop or continue.
+fn expansion_prompt(ui: &mut egui::Ui, job: &Job, prompt: &Prompt, actions: &mut Vec<Action>) {
+    let grown = match *prompt {
+        Prompt::LargeExpansion {
+            cause: ExpansionCause::Entries,
+            entries,
+            ..
+        } => format!("holds over {entries} items"),
+        Prompt::LargeExpansion { written, archive, .. } => {
+            format!(
+                "has unpacked to {} from a {} archive",
+                human_size(written),
+                human_size(archive)
+            )
+        }
+        _ => return,
+    };
+    let text = format!(
+        "“{}” {grown} and is still growing. This can be an archive bomb.",
+        file_name(job)
+    );
+    ui.add(egui::Label::new(text).wrap());
+    ui.horizontal(|ui| {
+        stop_button(ui, job, actions);
+        if ui.button("Continue").clicked() {
+            actions.push(Action::Answer(job.id, Answer::Continue { apply_to_all: false }));
         }
     });
 }

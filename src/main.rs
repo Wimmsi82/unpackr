@@ -10,6 +10,7 @@ mod libarchive;
 mod placement;
 mod queue;
 mod safe_paths;
+mod safety;
 mod settings;
 #[cfg(test)]
 mod tests;

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::extract::ExtractRequest;
 use crate::queue::{Answer, JobState, Prompt, Queue};
+use crate::safety::{ExpansionLimit, SafetyReport};
 use crate::settings::{FolderMode, Settings};
 
 /// How long a test job may run before the test fails as hanging.
@@ -59,15 +60,42 @@ fn run_job_with_timeout(
     archive: PathBuf,
     destination: PathBuf,
     settings: Settings,
-    mut answer: impl FnMut(&Prompt) -> Answer,
+    answer: impl FnMut(&Prompt) -> Answer,
     timeout: Duration,
 ) -> JobState {
-    let mut queue = Queue::new(eframe::egui::Context::default());
-    queue.add(ExtractRequest {
+    let request = ExtractRequest {
         archive,
         destination,
         settings,
-    });
+        expansion_limit: ExpansionLimit::default(),
+    };
+    run_request(request, answer, timeout).0
+}
+
+/// Like [`run_job`], but also returns the safety report of a successful job.
+fn run_job_report(
+    archive: PathBuf,
+    destination: PathBuf,
+    settings: Settings,
+    answer: impl FnMut(&Prompt) -> Answer,
+) -> (JobState, Option<SafetyReport>) {
+    let request = ExtractRequest {
+        archive,
+        destination,
+        settings,
+        expansion_limit: ExpansionLimit::default(),
+    };
+    run_request(request, answer, JOB_TIMEOUT)
+}
+
+/// Runs one request through the queue until its job ends. Panics if it is still active after `timeout`.
+fn run_request(
+    request: ExtractRequest,
+    mut answer: impl FnMut(&Prompt) -> Answer,
+    timeout: Duration,
+) -> (JobState, Option<SafetyReport>) {
+    let mut queue = Queue::new(eframe::egui::Context::default());
+    queue.add(request);
     let started = Instant::now();
     loop {
         queue.poll();
@@ -78,7 +106,8 @@ fn run_job_with_timeout(
             continue;
         }
         if !job.is_active() {
-            return queue.jobs.remove(0).state;
+            let finished = queue.jobs.remove(0);
+            return (finished.state, finished.report);
         }
         assert!(started.elapsed() < timeout, "job hangs");
         std::thread::sleep(Duration::from_millis(5));
@@ -211,7 +240,22 @@ fn seven_zip_and_gzip_files_unpack() {
 /// Pins that a wrong password triggers a second prompt flagged as wrong.
 #[test]
 fn password_is_asked_again_after_a_wrong_one() {
-    let root = workspace("passwort");
+    // Classic zip encryption verifies a password with a single check byte, so a wrong password passes that
+    // check once in 256 archives and only fails later at the CRC. The salt is random per archive; a fresh
+    // archive makes three unlucky draws in a row practically impossible.
+    for attempt in 0..3 {
+        if let Some(asked) = wrong_then_right_password(attempt) {
+            assert_eq!(asked, [false, true]);
+            return;
+        }
+    }
+    panic!("the wrong password passed the zip check byte three times in a row");
+}
+
+/// Extracts a fresh password-protected zip, answering first wrong, then right. Returns the `wrong` flags of
+/// the prompts, or `None` if the wrong password slipped through the zip check byte (see the caller).
+fn wrong_then_right_password(attempt: u32) -> Option<Vec<bool>> {
+    let root = workspace(&format!("passwort-{attempt}"));
     fs::write(root.join("quelle/geheim.txt"), "inhalt").unwrap();
     tool(
         "/usr/bin/zip",
@@ -220,13 +264,15 @@ fn password_is_asked_again_after_a_wrong_one() {
     );
 
     let mut asked = Vec::new();
+    let mut slipped = false;
     let state = run_job(
         root.join("quelle/tresor.zip"),
         root.join("ziel"),
         quiet_settings(),
         |prompt| {
             let Prompt::Password { wrong } = prompt else {
-                panic!("unexpected prompt")
+                slipped = true;
+                return Answer::Stop;
             };
             asked.push(*wrong);
             let text = if *wrong { "richtig" } else { "falsch" };
@@ -236,8 +282,11 @@ fn password_is_asked_again_after_a_wrong_one() {
             }
         },
     );
+    if slipped {
+        return None;
+    }
     assert_eq!(fs::read_to_string(done_path(state)).unwrap(), "inhalt");
-    assert_eq!(asked, [false, true]);
+    Some(asked)
 }
 
 /// Pins that answering a password prompt with Stop cancels the job and leaves the destination empty.
@@ -571,34 +620,46 @@ fn pax_record(key: &str, value: &str) -> String {
     format!("{length}{body}")
 }
 
-/// Pins that GNU sparse files keep their holes and full length.
-#[test]
-fn sparse_files_keep_their_holes_and_length() {
-    // Hand-built GNU sparse 1.0 archive: hole, 5000 bytes of data, hole up to 8 MiB.
-    // macOS tar does not create real holes on APFS, hence the hand-built archive.
-    const DATA_OFFSET: usize = 3 << 20;
-    const LENGTH: usize = 8 << 20;
-    let root = workspace("luecken");
+/// A hand-built GNU sparse 1.0 tar with one file `name`: data `regions` of (offset, length) filled with 7,
+/// and holes everywhere else up to `length`. macOS tar does not create real holes on APFS, hence by hand.
+fn gnu_sparse_tar(name: &str, regions: &[(usize, usize)], length: usize) -> Vec<u8> {
     let records: String = [
         ("GNU.sparse.major", "1".to_string()),
         ("GNU.sparse.minor", "0".to_string()),
-        ("GNU.sparse.name", "luecke.bin".to_string()),
-        ("GNU.sparse.realsize", LENGTH.to_string()),
+        ("GNU.sparse.name", name.to_string()),
+        ("GNU.sparse.realsize", length.to_string()),
     ]
     .iter()
     .map(|(key, value)| pax_record(key, value))
     .collect();
-    let mut archive = tar_header("PaxHeaders/luecke.bin", records.len(), b'x');
+    let mut archive = tar_header(&format!("PaxHeaders/{name}"), records.len(), b'x');
     let mut pax = records.into_bytes();
     pad_to_block(&mut pax);
     archive.extend(pax);
-    let mut body = format!("1\n{DATA_OFFSET}\n5000\n").into_bytes();
+    let mut map = format!("{}\n", regions.len());
+    for (offset, size) in regions {
+        map.push_str(&format!("{offset}\n{size}\n"));
+    }
+    let mut body = map.into_bytes();
     pad_to_block(&mut body);
-    body.extend(std::iter::repeat_n(7u8, 5000));
-    archive.extend(tar_header("GNUSparseFile.0/luecke.bin", body.len(), b'0'));
+    for (_, size) in regions {
+        body.extend(std::iter::repeat_n(7u8, *size));
+    }
+    archive.extend(tar_header(&format!("GNUSparseFile.0/{name}"), body.len(), b'0'));
     pad_to_block(&mut body);
     archive.extend(body);
     archive.extend(vec![0u8; 1024]);
+    archive
+}
+
+/// Pins that GNU sparse files keep their holes and full length.
+#[test]
+fn sparse_files_keep_their_holes_and_length() {
+    // Hole, 5000 bytes of data, hole up to 8 MiB.
+    const DATA_OFFSET: usize = 3 << 20;
+    const LENGTH: usize = 8 << 20;
+    let root = workspace("luecken");
+    let archive = gnu_sparse_tar("luecke.bin", &[(DATA_OFFSET, 5000)], LENGTH);
     fs::write(root.join("quelle/luecke.tar"), archive).unwrap();
 
     let path = done_path(run_job(
@@ -612,4 +673,453 @@ fn sparse_files_keep_their_holes_and_length() {
     assert!(content[..DATA_OFFSET].iter().all(|&byte| byte == 0));
     assert!(content[DATA_OFFSET..DATA_OFFSET + 5000].iter().all(|&byte| byte == 7));
     assert!(content[DATA_OFFSET + 5000..].iter().all(|&byte| byte == 0));
+}
+
+/// Pins the exact safety report for an archive that tries a path escape, links, an executable and a fifo.
+#[test]
+fn safety_report_counts_what_the_archive_tried() {
+    let root = workspace("bericht");
+    let outside = root.join("draussen");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("geheim.txt"), "secret").unwrap();
+    let script = format!(
+        "import tarfile, io\n\
+         t = tarfile.open('mix.tar', 'w')\n\
+         def add(name, data=b'', mode=0o644, kind=tarfile.REGTYPE, link=''):\n\
+        \x20   i = tarfile.TarInfo(name); i.type = kind; i.mode = mode; i.linkname = link; i.size = len(data)\n\
+        \x20   t.addfile(i, io.BytesIO(data) if data else None)\n\
+         add('../boese.txt', b'evil')\n\
+         add('plain.txt', b'hello')\n\
+         add('tool.sh', b'#!/bin/sh\\n', 0o755)\n\
+         add('door', kind=tarfile.SYMTYPE, link='{}')\n\
+         add('inner', kind=tarfile.SYMTYPE, link='plain.txt')\n\
+         add('copy.txt', kind=tarfile.LNKTYPE, link='door/geheim.txt')\n\
+         add('pipe', kind=tarfile.FIFOTYPE)\n\
+         t.close()\n",
+        outside.display()
+    );
+    tool("/usr/bin/python3", &root.join("quelle"), &["-I", "-c", &script]);
+
+    let settings = Settings {
+        folder_mode: FolderMode::Always,
+        ..quiet_settings()
+    };
+    let (state, report) = run_job_report(root.join("quelle/mix.tar"), root.join("ziel"), settings, |prompt| {
+        assert!(
+            matches!(prompt, Prompt::EntryError { .. }),
+            "only the refused hardlink may ask"
+        );
+        Answer::Continue { apply_to_all: true }
+    });
+    assert!(matches!(state, JobState::Done { had_errors: true, .. }));
+    let expected = SafetyReport {
+        entries: 7,
+        rewritten_paths: 1,
+        outside_links: 1,
+        refused_links: 1,
+        executables: 1,
+        special_skipped: 1,
+        written_bytes: 4 + 5 + 10,
+    };
+    assert_eq!(report, Some(expected));
+    assert_eq!(report.unwrap().findings(), 4);
+}
+
+/// Runs a Python `script` in `root/quelle` that builds the test archive.
+fn python_archive(root: &Path, script: &str) {
+    tool("/usr/bin/python3", &root.join("quelle"), &["-I", "-c", script]);
+}
+
+/// Pins that stopping a bomb never deletes a file the user put under a name the job had only picked: the
+/// refused hard link `X.txt` was never created, so a later file of that name is not the job's.
+#[test]
+fn stopping_a_bomb_keeps_a_user_file_under_a_name_the_job_only_picked() {
+    let root = workspace("bombe-fremde-datei");
+    python_archive(
+        &root,
+        "import tarfile, io\n\
+         t = tarfile.open('mix.tar.gz', 'w:gz')\n\
+         h = tarfile.TarInfo('X.txt'); h.type = tarfile.LNKTYPE; h.linkname = '..'; t.addfile(h)\n\
+         b = tarfile.TarInfo('gross.bin'); b.size = 8 * 1024 * 1024\n\
+         t.addfile(b, io.BytesIO(bytes(8 * 1024 * 1024)))\n\
+         t.close()\n",
+    );
+    let user_file = root.join("ziel/X.txt");
+    let request = ExtractRequest {
+        archive: root.join("quelle/mix.tar.gz"),
+        destination: root.join("ziel"),
+        settings: Settings {
+            folder_mode: FolderMode::Never,
+            ..quiet_settings()
+        },
+        expansion_limit: low_limit(),
+    };
+    let (state, _) = run_request(
+        request,
+        |prompt| match prompt {
+            Prompt::EntryError { .. } => {
+                // The user (or another program) takes the free name while the prompt is open.
+                fs::write(&user_file, "mine").unwrap();
+                Answer::Continue { apply_to_all: false }
+            }
+            _ => Answer::Stop,
+        },
+        JOB_TIMEOUT,
+    );
+    assert!(matches!(state, JobState::Cancelled));
+    assert_eq!(fs::read_to_string(&user_file).unwrap(), "mine");
+    assert!(
+        !root.join("ziel/gross.bin").exists(),
+        "the job's own partial file is gone"
+    );
+}
+
+/// Pins that names picked for entries that never reached the disk are not top-level items: the result is the
+/// one real file, placed without a wrapper folder, and no temporary folder stays behind.
+#[test]
+fn refused_entries_do_not_count_as_top_level_items() {
+    let root = workspace("phantom");
+    python_archive(
+        &root,
+        "import tarfile, io\n\
+         t = tarfile.open('phantom.tar', 'w')\n\
+         f = tarfile.TarInfo('echt.txt'); f.size = 5; t.addfile(f, io.BytesIO(b'hallo'))\n\
+         h = tarfile.TarInfo('kopie.txt'); h.type = tarfile.LNKTYPE; h.linkname = 'gespenst.txt'; t.addfile(h)\n\
+         t.close()\n",
+    );
+    let state = run_job(
+        root.join("quelle/phantom.tar"),
+        root.join("ziel"),
+        quiet_settings(),
+        |_| Answer::Continue { apply_to_all: true },
+    );
+    let JobState::Done { path, had_errors: true } = state else {
+        panic!("job did not finish with a skipped entry");
+    };
+    assert_eq!(path, root.join("ziel/echt.txt"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "hallo");
+    let names: Vec<_> = fs::read_dir(root.join("ziel"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["echt.txt"], "no temporary folder or other leftovers");
+}
+
+/// Pins that a link to the work folder itself counts as inside when the folder becomes the result, and as
+/// outside when the folder is the user's own destination.
+#[test]
+fn a_link_to_the_work_folder_is_judged_by_what_the_folder_is() {
+    for (mode, expected) in [(FolderMode::Always, 0), (FolderMode::Never, 1)] {
+        let root = workspace(&format!("wurzel-{mode:?}"));
+        python_archive(
+            &root,
+            "import tarfile, io\n\
+             t = tarfile.open('wurzel.tar', 'w')\n\
+             f = tarfile.TarInfo('a.txt'); f.size = 1; t.addfile(f, io.BytesIO(b'a'))\n\
+             s = tarfile.TarInfo('hier'); s.type = tarfile.SYMTYPE; s.linkname = '.'; t.addfile(s)\n\
+             t.close()\n",
+        );
+        let settings = Settings {
+            folder_mode: mode,
+            ..quiet_settings()
+        };
+        let (state, report) = run_job_report(root.join("quelle/wurzel.tar"), root.join("ziel"), settings, no_prompt);
+        done_path(state);
+        assert_eq!(report.unwrap().outside_links, expected, "{mode:?}");
+    }
+}
+
+/// Pins that a harmless archive reports no findings and counts its entries.
+#[test]
+fn clean_archive_reports_no_findings() {
+    let root = workspace("sauber");
+    fs::create_dir_all(root.join("quelle/projekt")).unwrap();
+    fs::write(root.join("quelle/projekt/a.txt"), "hallo").unwrap();
+    fs::write(root.join("quelle/projekt/b.txt"), "welt!").unwrap();
+    // `-D` leaves out folder entries, so the entry count is exactly the two files.
+    tool("/usr/bin/zip", &root.join("quelle"), &["-qrD", "paket.zip", "projekt"]);
+
+    let (state, report) = run_job_report(
+        root.join("quelle/paket.zip"),
+        root.join("ziel"),
+        quiet_settings(),
+        no_prompt,
+    );
+    done_path(state);
+    let report = report.unwrap();
+    assert_eq!(report.findings(), 0);
+    assert_eq!(report.entries, 2);
+    assert_eq!(report.written_bytes, 10);
+    assert_eq!(report.summary(), "2 items · nothing flagged");
+}
+
+/// Builds `bombe.tar.gz` with one 8 MiB file of zeros (a few KB packed) and returns a request with low limits.
+fn bomb_request(root: &Path, settings: Settings) -> ExtractRequest {
+    let source = root.join("quelle");
+    let script = "open('nullen.bin', 'wb').write(bytes(8 * 1024 * 1024))";
+    tool("/usr/bin/python3", &source, &["-I", "-c", script]);
+    tool("/usr/bin/bsdtar", &source, &["-czf", "bombe.tar.gz", "nullen.bin"]);
+    ExtractRequest {
+        archive: source.join("bombe.tar.gz"),
+        destination: root.join("ziel"),
+        settings,
+        expansion_limit: low_limit(),
+    }
+}
+
+/// Bomb limits low enough for test archives: 1 MiB and 10 times the archive size.
+fn low_limit() -> ExpansionLimit {
+    ExpansionLimit {
+        min_bytes: 1024 * 1024,
+        max_ratio: 10,
+        ..ExpansionLimit::default()
+    }
+}
+
+/// Runs `archive` from `root/quelle` into `root/ziel` with low bomb limits; returns the end state, the report
+/// and how often the bomb question was asked. `stop` answers it with "Stop"; other prompts continue.
+fn run_bomb(
+    root: &Path,
+    archive: &str,
+    settings: Settings,
+    limit: ExpansionLimit,
+    stop: bool,
+) -> (JobState, Option<SafetyReport>, u32) {
+    let request = ExtractRequest {
+        archive: root.join("quelle").join(archive),
+        destination: root.join("ziel"),
+        settings,
+        expansion_limit: limit,
+    };
+    let mut asked = 0;
+    let (state, report) = run_request(
+        request,
+        |prompt| match prompt {
+            Prompt::LargeExpansion { .. } => {
+                asked += 1;
+                if stop {
+                    Answer::Stop
+                } else {
+                    Answer::Continue { apply_to_all: false }
+                }
+            }
+            _ => Answer::Continue { apply_to_all: true },
+        },
+        JOB_TIMEOUT,
+    );
+    (state, report, asked)
+}
+
+/// Pins that an archive bomb asks exactly once, and that "Stop" cancels and leaves nothing behind.
+#[test]
+fn stopping_an_archive_bomb_cancels_and_leaves_nothing_behind() {
+    for mode in [FolderMode::OnlyIfMultiple, FolderMode::Never] {
+        let root = workspace(&format!("bombe-stopp-{mode:?}"));
+        let settings = Settings {
+            folder_mode: mode,
+            ..quiet_settings()
+        };
+        let mut asked = 0;
+        let (state, report) = run_request(
+            bomb_request(&root, settings),
+            |prompt| {
+                assert!(matches!(prompt, Prompt::LargeExpansion { .. }));
+                asked += 1;
+                Answer::Stop
+            },
+            JOB_TIMEOUT,
+        );
+        assert!(matches!(state, JobState::Cancelled), "{mode:?}");
+        assert!(report.is_none());
+        assert_eq!(asked, 1, "{mode:?}");
+        // Even without a temp folder the half-written file of the current entry is deleted.
+        assert_eq!(fs::read_dir(root.join("ziel")).unwrap().count(), 0, "{mode:?}");
+    }
+}
+
+/// Pins that "Continue" finishes the bomb and that the question is not repeated for the rest of the job.
+#[test]
+fn continuing_an_archive_bomb_finishes_after_one_question() {
+    let root = workspace("bombe-weiter");
+    let mut asked = 0;
+    let (state, report) = run_request(
+        bomb_request(&root, quiet_settings()),
+        |_| {
+            asked += 1;
+            Answer::Continue { apply_to_all: false }
+        },
+        JOB_TIMEOUT,
+    );
+    let path = done_path(state);
+    assert_eq!(asked, 1);
+    assert_eq!(fs::metadata(path).unwrap().len(), 8 * 1024 * 1024);
+    assert_eq!(report.unwrap().written_bytes, 8 * 1024 * 1024);
+}
+
+/// Pins that holes count towards the bomb limit: a sparse entry with a few bytes of payload and a huge declared
+/// length asks before the holes are made, and "Stop" leaves nothing behind.
+#[test]
+fn sparse_bomb_is_caught_before_its_holes_are_made() {
+    let root = workspace("bombe-luecken");
+    let archive = gnu_sparse_tar("leer.bin", &[(0, 100)], 64 << 20);
+    fs::write(root.join("quelle/leer.tar"), archive).unwrap();
+    let (state, _, asked) = run_bomb(&root, "leer.tar", quiet_settings(), low_limit(), true);
+    assert!(matches!(state, JobState::Cancelled));
+    assert_eq!(asked, 1);
+    assert_eq!(fs::read_dir(root.join("ziel")).unwrap().count(), 0);
+}
+
+/// Pins that after "Continue" the question comes back for every further tenfold growth of the output.
+#[test]
+fn a_growing_bomb_is_asked_again_after_each_tenfold() {
+    let root = workspace("bombe-wachsend");
+    // Data at 2 MiB (asks), at 30 MiB (over 10x of 2 MiB, asks) and a length of 400 MiB (over 10x of 30 MiB).
+    let archive = gnu_sparse_tar("wachsend.bin", &[(2 << 20, 100), (30 << 20, 100)], 400 << 20);
+    fs::write(root.join("quelle/wachsend.tar"), archive).unwrap();
+    let (state, report, asked) = run_bomb(&root, "wachsend.tar", quiet_settings(), low_limit(), false);
+    let path = done_path(state);
+    assert_eq!(asked, 3);
+    assert_eq!(fs::metadata(path).unwrap().len(), 400 << 20);
+    assert_eq!(
+        report.unwrap().written_bytes,
+        200,
+        "written bytes stay the bytes actually written"
+    );
+}
+
+/// Pins that an archive with more entries than the limit asks once, whatever the answer.
+#[test]
+fn too_many_entries_ask_once() {
+    for stop in [false, true] {
+        let root = workspace(&format!("viele-{stop}"));
+        for index in 0..4 {
+            fs::write(root.join(format!("quelle/{index}.txt")), "x").unwrap();
+        }
+        tool(
+            "/usr/bin/zip",
+            &root.join("quelle"),
+            &["-q", "viele.zip", "0.txt", "1.txt", "2.txt", "3.txt"],
+        );
+        let limit = ExpansionLimit {
+            max_entries: 2,
+            ..ExpansionLimit::default()
+        };
+        let (state, _, asked) = run_bomb(&root, "viele.zip", quiet_settings(), limit, stop);
+        assert_eq!(asked, 1, "stop: {stop}");
+        if stop {
+            assert!(matches!(state, JobState::Cancelled));
+            assert_eq!(fs::read_dir(root.join("ziel")).unwrap().count(), 0);
+        } else {
+            assert_eq!(fs::read_dir(done_path(state)).unwrap().count(), 4);
+        }
+    }
+}
+
+/// Pins that "Stop" in direct mode removes this job's earlier items and nothing of the user's.
+#[test]
+fn stopping_a_bomb_in_direct_mode_removes_only_what_the_job_created() {
+    let root = workspace("bombe-direkt");
+    let source = root.join("quelle");
+    fs::write(root.join("ziel/meins.txt"), "mine").unwrap();
+    fs::write(source.join("erst.txt"), "klein").unwrap();
+    tool(
+        "/usr/bin/python3",
+        &source,
+        &["-I", "-c", "open('nullen.bin', 'wb').write(bytes(8 << 20))"],
+    );
+    tool(
+        "/usr/bin/bsdtar",
+        &source,
+        &["-czf", "zwei.tar.gz", "erst.txt", "nullen.bin"],
+    );
+    let settings = Settings {
+        folder_mode: FolderMode::Never,
+        ..quiet_settings()
+    };
+    let (state, _, asked) = run_bomb(&root, "zwei.tar.gz", settings, low_limit(), true);
+    assert!(matches!(state, JobState::Cancelled));
+    assert_eq!(asked, 1);
+    let left: Vec<_> = fs::read_dir(root.join("ziel"))
+        .unwrap()
+        .map(|item| item.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["meins.txt"]);
+    assert_eq!(fs::read_to_string(root.join("ziel/meins.txt")).unwrap(), "mine");
+}
+
+/// Pins that a symlink chain is judged by where it really leads: `a/s -> .` then `a/t -> s/../../x` looks
+/// harmless as text but resolves to the destination folder outside the extracted items.
+#[test]
+fn link_chains_are_judged_where_they_really_lead() {
+    let root = workspace("kette");
+    fs::write(root.join("ziel/x"), "outside").unwrap();
+    let script = "import tarfile\n\
+         t = tarfile.open('kette.tar', 'w')\n\
+         d = tarfile.TarInfo('a'); d.type = tarfile.DIRTYPE; t.addfile(d)\n\
+         s = tarfile.TarInfo('a/s'); s.type = tarfile.SYMTYPE; s.linkname = '.'; t.addfile(s)\n\
+         l = tarfile.TarInfo('a/t'); l.type = tarfile.SYMTYPE; l.linkname = 's/../../x'; t.addfile(l)\n\
+         t.close()\n";
+    tool("/usr/bin/python3", &root.join("quelle"), &["-I", "-c", script]);
+    let settings = Settings {
+        folder_mode: FolderMode::Always,
+        ..quiet_settings()
+    };
+    let (state, report) = run_job_report(root.join("quelle/kette.tar"), root.join("ziel"), settings, no_prompt);
+    done_path(state);
+    assert_eq!(report.unwrap().outside_links, 1);
+}
+
+/// Pins that in direct mode a link into the user's existing folder counts as outside, even though the
+/// archive's own folder of that name was renamed and the link text looks like it stays inside.
+#[test]
+fn direct_mode_links_into_existing_folders_count_as_outside() {
+    let root = workspace("direkt-link");
+    fs::create_dir_all(root.join("ziel/docs")).unwrap();
+    fs::write(root.join("ziel/docs/geheim.txt"), "secret").unwrap();
+    let script = "import tarfile, io\n\
+         t = tarfile.open('docs.tar', 'w')\n\
+         f = tarfile.TarInfo('docs/a.txt'); f.size = 2; t.addfile(f, io.BytesIO(b'ok'))\n\
+         l = tarfile.TarInfo('zeiger'); l.type = tarfile.SYMTYPE; l.linkname = 'docs/geheim.txt'; t.addfile(l)\n\
+         t.close()\n";
+    tool("/usr/bin/python3", &root.join("quelle"), &["-I", "-c", script]);
+    let settings = Settings {
+        folder_mode: FolderMode::Never,
+        ..quiet_settings()
+    };
+    let (state, report) = run_job_report(root.join("quelle/docs.tar"), root.join("ziel"), settings, no_prompt);
+    assert!(matches!(state, JobState::Done { had_errors: false, .. }));
+    assert!(
+        root.join("ziel/docs-1/a.txt").is_file(),
+        "the archive's folder is renamed"
+    );
+    assert_eq!(report.unwrap().outside_links, 1);
+}
+
+/// Pins that a sanitized hard link target counts as a rewritten path, and that a hard link to a missing
+/// source is an ordinary entry error, not a refusal.
+#[test]
+fn hard_link_targets_are_reported_precisely() {
+    let root = workspace("hardlink-bericht");
+    let script = "import tarfile, io\n\
+         t = tarfile.open('h.tar', 'w')\n\
+         f = tarfile.TarInfo('ordner/a.txt'); f.size = 5; t.addfile(f, io.BytesIO(b'hallo'))\n\
+         h = tarfile.TarInfo('ordner/b.txt'); h.type = tarfile.LNKTYPE; h.linkname = '../../ordner/a.txt'; t.addfile(h)\n\
+         m = tarfile.TarInfo('ordner/c.txt'); m.type = tarfile.LNKTYPE; m.linkname = 'ordner/fehlt.txt'; t.addfile(m)\n\
+         t.close()\n";
+    tool("/usr/bin/python3", &root.join("quelle"), &["-I", "-c", script]);
+    let settings = Settings {
+        folder_mode: FolderMode::Always,
+        ..quiet_settings()
+    };
+    let (state, report) = run_job_report(root.join("quelle/h.tar"), root.join("ziel"), settings, |prompt| {
+        assert!(matches!(prompt, Prompt::EntryError { .. }));
+        Answer::Continue { apply_to_all: true }
+    });
+    let JobState::Done { path, had_errors: true } = state else {
+        panic!("the missing source must be an entry error");
+    };
+    assert_eq!(fs::read_to_string(path.join("ordner/b.txt")).unwrap(), "hallo");
+    let report = report.unwrap();
+    assert_eq!(report.rewritten_paths, 1);
+    assert_eq!(report.refused_links, 0);
 }

@@ -1,25 +1,30 @@
 //! Reads the entries of an archive and writes them safely into a work folder.
 //! No entry may leave the work folder, and existing files are never overwritten.
 
+mod failures;
+mod guard;
+mod links;
+mod names;
+mod split;
+
 use std::cell::Cell;
-use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::ffi::OsStrExt;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use crate::encoding;
 use crate::extract::ExtractError;
-use crate::formats;
 use crate::libarchive::{ArchiveReader, Block, EntryInfo, EntryKind, PasswordProvider};
 use crate::placement;
 use crate::queue::{Answer, JobLink, Prompt};
 use crate::safe_paths;
+use crate::safety::{self, ExpansionLimit, SafetyReport};
 use crate::settings::Settings;
+use guard::BombState;
+use links::{CreatedItems, CreatedLink, LinkFailure};
 
 // Buffer for joining split files and for writing extracted data.
 const COPY_BUFFER_SIZE: usize = 1024 * 1024;
@@ -30,10 +35,12 @@ const PERMISSION_MASK: u32 = 0o777;
 
 /// What came out of an extraction.
 pub struct Summary {
-    /// Names of the top-level items, in order of appearance.
+    /// Names of the top-level items the job created, in order of first creation, without duplicates.
     pub top_level: Vec<String>,
     /// True if some entries failed and were skipped.
     pub had_errors: bool,
+    /// What the archive tried to do.
+    pub report: SafetyReport,
 }
 
 /// Extracts one archive into a work folder.
@@ -42,7 +49,6 @@ pub struct Unpacker<'a> {
     settings: &'a Settings,
     volumes: &'a [PathBuf],
     rename_conflicts: bool,
-    top_level: Vec<String>,
     // Original top-level name to the name actually used on disk (differs when a name was taken).
     renamed: HashMap<String, String>,
     // Character set the user picked in a prompt, reused for the rest of the archive.
@@ -55,6 +61,14 @@ pub struct Unpacker<'a> {
     archive_size: u64,
     // Folder dates are applied at the very end, see `apply_directory_times`.
     directory_times: Vec<(PathBuf, SystemTime)>,
+    report: SafetyReport,
+    limit: ExpansionLimit,
+    // Where the archive-bomb guard stands; see `guard.rs`.
+    bomb: BombState,
+    // Symlinks created by this job, judged once all entries are on disk (see `count_outside_links`).
+    created_links: Vec<CreatedLink>,
+    // The top-level items this job really created, with their identity; see `links.rs`.
+    created: CreatedItems,
 }
 
 /// Builds the password callback for libarchive. It asks the user through `link`; `refused` is set when the
@@ -77,13 +91,6 @@ fn password_provider(link: &JobLink, refused: Rc<Cell<bool>>) -> PasswordProvide
     })
 }
 
-/// True if a libarchive message reports encryption that cannot be handled by a passphrase,
-/// for example encrypted headers or an unsupported cipher.
-fn unsupported_encryption(message: &str) -> bool {
-    let lower = message.to_lowercase();
-    lower.contains("encrypt") && !lower.contains("passphrase")
-}
-
 /// Progress as a fraction of `total`; a zero total counts as 1 to avoid dividing by zero.
 #[allow(clippy::cast_precision_loss)] // progress display only; f32 precision is plenty
 fn progress_fraction(done: u64, total: u64) -> f32 {
@@ -104,7 +111,6 @@ impl<'a> Unpacker<'a> {
             settings,
             volumes,
             rename_conflicts,
-            top_level: Vec::new(),
             renamed: HashMap::new(),
             chosen_encoding: None,
             ignore_errors: false,
@@ -112,7 +118,18 @@ impl<'a> Unpacker<'a> {
             quarantine: placement::read_quarantine(&volumes[0]),
             archive_size,
             directory_times: Vec::new(),
+            report: SafetyReport::default(),
+            limit: ExpansionLimit::default(),
+            bomb: BombState::default(),
+            created_links: Vec::new(),
+            created: CreatedItems::default(),
         }
+    }
+
+    /// Replaces the archive-bomb limit. Only extract.rs passes one, so tests can lower it.
+    pub fn with_limit(mut self, limit: ExpansionLimit) -> Self {
+        self.limit = limit;
+        self
     }
 
     /// Extracts all entries. Prompts (password, character set, errors) go through `link`.
@@ -144,11 +161,16 @@ impl<'a> Unpacker<'a> {
                 return self.join_volumes(link);
             }
             first = false;
+            self.report.entries += 1;
+            self.guard_entries(link)?;
             let Some(relative) = self.target_path(&entry, &reader, link)? else {
                 continue;
             };
             link.report(self.fraction(&reader), &relative.to_string_lossy());
             if let Err(message) = self.write_entry(&mut reader, &entry, &relative, link) {
+                if self.bomb.refused {
+                    return Err(self.refuse_expansion());
+                }
                 if refused.get() || link.cancelled() {
                     return Err(ExtractError::Cancelled);
                 }
@@ -156,33 +178,25 @@ impl<'a> Unpacker<'a> {
             }
         }
         self.apply_directory_times();
-        Ok(Summary {
-            top_level: self.top_level,
+        self.count_outside_links(link)?;
+        Ok(self.into_summary())
+    }
+
+    /// Hands the collected results over to the caller.
+    fn into_summary(self) -> Summary {
+        // Renamed duplicates (`a 2.txt`) were created too, but only the mapped names count as top-level items.
+        let mapped: HashSet<&String> = self.renamed.values().collect();
+        let top_level = self
+            .created
+            .names()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| mapped.contains(name))
+            .collect();
+        Summary {
+            top_level,
             had_errors: self.had_errors,
-        })
-    }
-
-    /// File name of the first volume, for messages.
-    fn archive_name(&self) -> String {
-        self.volumes[0]
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-    }
-
-    /// Turns a libarchive message into a user-facing `Failed` error. `while_opening` selects the wording
-    /// for archives that cannot be read at all.
-    fn fatal(&self, message: &str, while_opening: bool) -> ExtractError {
-        let name = self.archive_name();
-        let text = if unsupported_encryption(message) {
-            format!("“{name}” is password-protected. This format does not support passwords yet.")
-        } else if while_opening {
-            format!("The contents of “{name}” cannot be extracted ({message}).")
-        } else {
-            format!("A problem occurred while reading “{name}”: {message}")
-        };
-        ExtractError::Failed(text)
+            report: self.report,
+        }
     }
 
     /// A single, uncompressed file is not an archive. Split files are the exception: they are only joined.
@@ -195,121 +209,9 @@ impl<'a> Unpacker<'a> {
         reader.is_raw() && !reader.is_compressed() && self.volumes.len() > 1
     }
 
-    /// Joins the volumes of a split file in order.
-    /// This deliberately bypasses libarchive: there, the content of small volumes arrived twice.
-    fn join_volumes(mut self, link: &JobLink) -> Result<Summary, ExtractError> {
-        let name = formats::archive_base_name(&self.volumes[0]);
-        let relative = self.map_top_level(Path::new(&name));
-        let joined = self.copy_volumes(&relative, link);
-        if link.cancelled() {
-            return Err(ExtractError::Cancelled);
-        }
-        joined.map_err(|error| self.fatal(&error.to_string(), false))?;
-        Ok(Summary {
-            top_level: self.top_level,
-            had_errors: false,
-        })
-    }
-
-    /// Appends every volume to a new file at `relative`. On cancel the partial file is removed.
-    fn copy_volumes(&self, relative: &Path, link: &JobLink) -> io::Result<()> {
-        let (mut file, path) = safe_paths::create_new_file(&safe_paths::target_in_parent(self.root, relative)?)?;
-        let mut buffer = vec![0u8; COPY_BUFFER_SIZE];
-        let mut written = 0u64;
-        for volume in self.volumes {
-            let mut part = File::open(volume)?;
-            loop {
-                let count = part.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                if link.cancelled() {
-                    // Close the handle first, then delete: a partial file would look like a complete one.
-                    drop(file);
-                    return fs::remove_file(&path);
-                }
-                file.write_all(&buffer[..count])?;
-                written += count as u64;
-                link.report(
-                    progress_fraction(written, self.archive_size),
-                    &relative.to_string_lossy(),
-                );
-            }
-        }
-        if let Some(value) = &self.quarantine {
-            placement::apply_quarantine(&file, value);
-        }
-        Ok(())
-    }
-
     /// Extraction progress as a fraction of the total archive size.
     fn fraction(&self, reader: &ArchiveReader) -> f32 {
         progress_fraction(reader.consumed_bytes(), self.archive_size)
-    }
-
-    /// Target path of an entry relative to the work folder. `None` for entries that are skipped.
-    fn target_path(
-        &mut self,
-        entry: &EntryInfo,
-        reader: &ArchiveReader,
-        link: &JobLink,
-    ) -> Result<Option<PathBuf>, ExtractError> {
-        // Compressed single files have no name inside the archive. It comes from the archive's file name.
-        let name = if reader.is_raw() {
-            formats::archive_base_name(&self.volumes[0])
-        } else {
-            self.decode_name(&entry.raw_path, link)?
-        };
-        // Sanitizing strips `..` and absolute prefixes, so the path cannot point outside the work folder.
-        let Some(relative) = safe_paths::sanitize(&name) else {
-            return Ok(None);
-        };
-        Ok(Some(self.map_top_level(&relative)))
-    }
-
-    /// Decodes an entry name: with the fixed character set, with a confidently detected one, or after asking.
-    fn decode_name(&mut self, raw: &[u8], link: &JobLink) -> Result<String, ExtractError> {
-        // ASCII is identical in every supported character set, so no decision is needed.
-        if raw.is_ascii() {
-            return Ok(String::from_utf8_lossy(raw).into_owned());
-        }
-        let fixed = self.settings.filename_encoding.or(self.chosen_encoding);
-        if let Some(text) = fixed.and_then(|id| encoding::decode(raw, id)) {
-            return Ok(text);
-        }
-        let detection = encoding::detect(raw);
-        let confident = detection.confidence * 100.0 >= f32::from(self.settings.detection_threshold);
-        if let Some(text) = confident.then(|| encoding::decode(raw, detection.encoding)).flatten() {
-            return Ok(text);
-        }
-        match link.ask(Prompt::Encoding { sample: raw.to_vec() }) {
-            Answer::Encoding(id) => {
-                self.chosen_encoding = Some(id);
-                Ok(encoding::decode(raw, id).unwrap_or_else(|| String::from_utf8_lossy(raw).into_owned()))
-            }
-            _ => Err(ExtractError::Cancelled),
-        }
-    }
-
-    /// Records the top-level item and, when extracting directly, avoids taken names. Returns the path to use.
-    fn map_top_level(&mut self, relative: &Path) -> PathBuf {
-        let mut parts = relative.iter();
-        let first = parts.next().unwrap_or_default().to_string_lossy().into_owned();
-        let mapped = if let Some(mapped) = self.renamed.get(&first) {
-            mapped.clone()
-        } else {
-            let mapped = if self.rename_conflicts {
-                // The first time a name appears, pick a free one and keep it for all later entries below it.
-                let free = placement::unique_path(&self.root.join(&first));
-                free.file_name().unwrap_or_default().to_string_lossy().into_owned()
-            } else {
-                first.clone()
-            };
-            self.renamed.insert(first, mapped.clone());
-            self.top_level.push(mapped.clone());
-            mapped
-        };
-        Path::new(&mapped).join(parts.as_path())
     }
 
     /// Writes one entry to disk according to its kind. Errors are returned as text for the error prompt.
@@ -325,14 +227,25 @@ impl<'a> Unpacker<'a> {
             EntryKind::Directory => self.make_directory(entry, relative).map_err(described),
             EntryKind::File => self.write_file(reader, entry, relative, link),
             EntryKind::Symlink => self.make_symlink(entry, relative).map_err(described),
-            EntryKind::Hardlink => self.make_hardlink(entry, relative).map_err(described),
-            EntryKind::Other => Ok(()),
+            EntryKind::Hardlink => match self.make_hardlink(entry, relative) {
+                Ok(()) => Ok(()),
+                // Only policy refusals are findings; a missing source or a full disk is an ordinary error.
+                Err(LinkFailure::Refused(message)) => {
+                    self.report.refused_links += 1;
+                    Err(message)
+                }
+                Err(LinkFailure::Failed(error)) => Err(error.to_string()),
+            },
+            EntryKind::Other => {
+                self.report.special_skipped += 1;
+                Ok(())
+            }
         }
     }
 
     /// Creates a folder and remembers its date for later.
     fn make_directory(&mut self, entry: &EntryInfo, relative: &Path) -> io::Result<()> {
-        let path = safe_paths::real_directory(self.root, relative)?;
+        let path = self.create_directories(relative)?;
         if let Some(time) = entry_time(entry) {
             self.directory_times.push((path, time));
         }
@@ -347,10 +260,12 @@ impl<'a> Unpacker<'a> {
         relative: &Path,
         link: &JobLink,
     ) -> Result<(), String> {
-        let wanted = safe_paths::target_in_parent(self.root, relative).map_err(|error| error.to_string())?;
+        let wanted = self.create_parent(relative).map_err(|error| error.to_string())?;
         let (file, path) = safe_paths::create_new_file(&wanted).map_err(|error| error.to_string())?;
+        self.note_created(&path);
         let mut output = io::BufWriter::with_capacity(COPY_BUFFER_SIZE, file);
         let item = relative.to_string_lossy();
+        let written_before = self.report.written_bytes;
         let copied = self.copy_blocks(reader, &mut output, &item, link);
         let file = copied.and_then(|()| {
             output
@@ -362,22 +277,26 @@ impl<'a> Unpacker<'a> {
             Err(message) => {
                 // A half-written file looks like a complete one and would be a trap.
                 let _ = fs::remove_file(&path);
+                self.forget_created(&path);
+                self.report.written_bytes = written_before;
                 return Err(message);
             }
         };
+        self.report.executables += u64::from(safety::is_executable(entry.permissions));
         self.finish_file(&file, entry);
         Ok(())
     }
 
     /// Writes the blocks of the current entry at their positions. Gaps stay zeros and the final length is correct.
     fn copy_blocks(
-        &self,
+        &mut self,
         reader: &mut ArchiveReader,
         output: &mut io::BufWriter<File>,
         item: &str,
         link: &JobLink,
     ) -> Result<(), String> {
         let failed = |error: io::Error| format!("Write failed: {error}");
+        let start = self.bomb.logical_bytes;
         let mut position = 0u64;
         let end = loop {
             if link.cancelled() {
@@ -391,20 +310,26 @@ impl<'a> Unpacker<'a> {
             if block.offset < position {
                 return Err("Invalid position in archive".to_string());
             }
+            let extent = block.offset.saturating_add(block.bytes.len() as u64);
+            // Checked before seeking: a sparse entry can claim terabytes of holes with a few bytes of payload.
+            self.guard_size(start.saturating_add(extent), link)?;
             // Sparse files skip over holes; seeking leaves them as zeros without writing them.
             if block.offset > position {
                 output.seek(SeekFrom::Start(block.offset)).map_err(failed)?;
             }
             output.write_all(block.bytes).map_err(failed)?;
-            position = block.offset + block.bytes.len() as u64;
+            position = extent;
+            self.report.written_bytes += block.bytes.len() as u64;
             link.report(self.fraction(reader), item);
         };
         output.flush().map_err(failed)?;
         // If a sparse file ends in a hole, its length only exists in the end offset.
         let length = position.max(end);
+        self.guard_size(start.saturating_add(length), link)?;
         if output.get_ref().metadata().map_err(failed)?.len() < length {
             output.get_ref().set_len(length).map_err(failed)?;
         }
+        self.bomb.logical_bytes = start.saturating_add(length);
         Ok(())
     }
 
@@ -420,64 +345,6 @@ impl<'a> Unpacker<'a> {
         if entry.permissions != 0 {
             let mode = (entry.permissions & PERMISSION_MASK) | OWNER_ACCESS;
             let _ = file.set_permissions(fs::Permissions::from_mode(mode));
-        }
-    }
-
-    /// Creates a symlink. The target is stored unchanged. Later entries cannot write through it: every path
-    /// the unpacker writes to or links from is resolved with `safe_paths`, which refuses symlinked folders.
-    fn make_symlink(&mut self, entry: &EntryInfo, relative: &Path) -> io::Result<()> {
-        let target = entry
-            .link_target
-            .as_deref()
-            .ok_or_else(|| io::Error::other("Link without target"))?;
-        let path = placement::unique_path(&safe_paths::target_in_parent(self.root, relative)?);
-        std::os::unix::fs::symlink(OsStr::from_bytes(target), path)
-    }
-
-    /// Creates a hardlink. Hardlinks point to an already extracted file of the same archive.
-    fn make_hardlink(&mut self, entry: &EntryInfo, relative: &Path) -> io::Result<()> {
-        let target = entry
-            .link_target
-            .as_deref()
-            .ok_or_else(|| io::Error::other("Link without target"))?;
-        // The target is sanitized and mapped like any entry path, so `../` and absolute paths are refused.
-        let mapped = safe_paths::sanitize(&String::from_utf8_lossy(target))
-            .map(|path| self.map_top_level(&path))
-            .ok_or_else(|| io::Error::other("Link points outside the archive"))?;
-        // `existing_in_parent` checks every folder on the way without creating any. A plain `join` would let an
-        // earlier symlink entry (`door -> ~/.ssh`) route the link to a file outside the work folder.
-        let source = safe_paths::existing_in_parent(self.root, &mapped)?;
-        // `symlink_metadata` does not follow the last component: a symlink is refused instead of being linked to.
-        if !fs::symlink_metadata(&source)?.is_file() {
-            return Err(io::Error::other("Link target is not a file"));
-        }
-        fs::hard_link(
-            source,
-            placement::unique_path(&safe_paths::target_in_parent(self.root, relative)?),
-        )
-    }
-
-    /// Handles a failed entry: unsupported encryption aborts the job; other errors are counted and, unless
-    /// "apply to all" was chosen, the user decides whether to continue.
-    fn entry_failed(&mut self, relative: &Path, message: &str, link: &JobLink) -> Result<(), ExtractError> {
-        if unsupported_encryption(message) {
-            return Err(self.fatal(message, false));
-        }
-        self.had_errors = true;
-        if self.ignore_errors {
-            return Ok(());
-        }
-        let text = format!(
-            "“{}” could not be extracted from “{}”: {message}",
-            relative.display(),
-            self.archive_name()
-        );
-        match link.ask(Prompt::EntryError { message: text }) {
-            Answer::Continue { apply_to_all } => {
-                self.ignore_errors = apply_to_all;
-                Ok(())
-            }
-            _ => Err(ExtractError::Cancelled),
         }
     }
 

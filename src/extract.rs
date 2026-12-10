@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use crate::formats;
 use crate::placement;
 use crate::queue::{Answer, JobLink, Prompt};
+use crate::safety::{ExpansionLimit, SafetyReport};
 use crate::settings::{FolderDate, FolderMode, Settings};
 use crate::unpacker::{Summary, Unpacker};
 
@@ -17,6 +18,8 @@ pub struct ExtractRequest {
     pub archive: PathBuf,
     pub destination: PathBuf,
     pub settings: Settings,
+    /// When the output counts as an archive bomb. Not a user setting; tests lower it.
+    pub expansion_limit: ExpansionLimit,
 }
 
 /// Result of a successful job.
@@ -26,6 +29,8 @@ pub struct Outcome {
     pub path: PathBuf,
     /// True if some entries were skipped after errors.
     pub had_errors: bool,
+    /// What the archive tried to do.
+    pub report: SafetyReport,
 }
 
 /// Why a job has no result.
@@ -57,7 +62,9 @@ pub fn run(request: &ExtractRequest, link: &JobLink) -> Result<Outcome, ExtractE
         destination.clone()
     };
 
-    let unpacked = Unpacker::new(&work_dir, settings, &volumes, !use_temp).unpack(link);
+    let unpacked = Unpacker::new(&work_dir, settings, &volumes, !use_temp)
+        .with_limit(request.expansion_limit)
+        .unpack(link);
     let summary = match unpacked {
         Ok(summary) if !summary.top_level.is_empty() => summary,
         other => {
@@ -81,6 +88,7 @@ pub fn run(request: &ExtractRequest, link: &JobLink) -> Result<Outcome, ExtractE
     Ok(Outcome {
         path,
         had_errors: summary.had_errors,
+        report: summary.report,
     })
 }
 

@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::extract::{self, ExtractError, ExtractRequest, Outcome};
+use crate::safety::{ExpansionCause, SafetyReport};
 
 /// Minimum gap between progress events. Faster updates are invisible and slow down archives with many small files.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(50);
@@ -26,10 +27,24 @@ pub enum JobState {
 
 /// Question to the user while a job is running.
 pub enum Prompt {
-    Password { wrong: bool },
-    Encoding { sample: Vec<u8> },
-    EntryError { message: String },
+    Password {
+        wrong: bool,
+    },
+    Encoding {
+        sample: Vec<u8>,
+    },
+    EntryError {
+        message: String,
+    },
     NotWritable,
+    /// The output looks like an archive bomb. `cause` says which limit tripped; `written` and `archive` are
+    /// byte counts, `entries` the number of entries seen so far.
+    LargeExpansion {
+        cause: ExpansionCause,
+        written: u64,
+        archive: u64,
+        entries: u64,
+    },
 }
 
 /// The user's answer to a [`Prompt`].
@@ -59,6 +74,8 @@ pub struct Job {
     pub fraction: f32,
     pub current_item: String,
     pub prompt: Option<Prompt>,
+    /// What the archive tried to do; set once the job finished successfully.
+    pub report: Option<SafetyReport>,
     cancel: Arc<AtomicBool>,
     answers: Sender<Answer>,
 }
@@ -193,6 +210,7 @@ impl Queue {
             fraction: 0.0,
             current_item: String::new(),
             prompt: None,
+            report: None,
             cancel,
             answers,
         });
@@ -258,10 +276,13 @@ fn apply_event(job: &mut Job, event: Event) {
         Event::Finished(_, result) => {
             job.prompt = None;
             job.state = match result {
-                Ok(outcome) => JobState::Done {
-                    path: outcome.path,
-                    had_errors: outcome.had_errors,
-                },
+                Ok(outcome) => {
+                    job.report = Some(outcome.report);
+                    JobState::Done {
+                        path: outcome.path,
+                        had_errors: outcome.had_errors,
+                    }
+                }
                 Err(ExtractError::Cancelled) => JobState::Cancelled,
                 Err(ExtractError::Failed(message)) => JobState::Failed(message),
             };

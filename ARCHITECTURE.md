@@ -33,7 +33,13 @@ Finder / drag & drop / CLI argument
    from goes through `safe_paths.rs` first: `../` and absolute names are refused, symlinked folders on
    the way are refused, and files are created with `O_EXCL`, so nothing existing is overwritten. The
    tests `entries_cannot_escape_the_destination` and `hardlinks_cannot_escape_through_symlinks` pin
-   this. Data is copied block by block, holes in sparse files stay holes.
+   this. Data is copied block by block, holes in sparse files stay holes. While it works, the
+   unpacker also fills a `SafetyReport` (`safety.rs`): rewritten paths, symlinks pointing outside (judged
+   with `canonicalize` after the last entry, so link chains count), hard links refused by policy,
+   executables and skipped special files. The archive bomb guard (`unpacker/guard.rs`) asks when the
+   logical output (holes included) passes 1 GiB and 100 times the archive size, again after every further
+   tenfold growth, and once past a million entries. "Stop" removes what the job created. The report
+   travels with the job to the window.
 5. **Placement.** By default one top-level item is placed directly and several items get a folder
    named after the archive (`formats.rs::archive_base_name`). The folder mode setting can change this to
    "always" or "never". Name clashes get a `-1`, `-2` suffix.
@@ -50,8 +56,14 @@ Finder / drag & drop / CLI argument
 | `queue.rs` | Worker thread, job states, channels between UI and worker |
 | `extract.rs` | One job end to end: destination, temp folder, placement, trash, Finder |
 | `unpacker.rs` | Reads entries and writes files, directories and links safely |
+| `unpacker/names.rs` | Entry name decoding, sanitizing, mapping top-level names to free ones |
+| `unpacker/links.rs` | Symlinks and hard links, the outside-link check after extraction, cleanup after a stop |
+| `unpacker/guard.rs` | Archive-bomb guard: logical size, regrowth and entry count prompts |
+| `unpacker/failures.rs` | User-facing error texts and the failed-entry prompt |
+| `unpacker/split.rs` | Joining plain split files (`.001`, `.002`) |
 | `libarchive.rs` | Thin safe wrapper around the system libarchive (`libarchive.2.dylib`) |
 | `safe_paths.rs` | Path sanitizing and no-overwrite file creation |
+| `safety.rs` | Safety report counters and summary line, archive-bomb limits, pure link and name checks, size text |
 | `placement.rs` | Temp folders, unique names, dates, Trash, Finder, quarantine flag |
 | `formats.rs` | Supported formats, archive base names, multi-part volumes |
 | `encoding.rs` | File-name encodings via CoreFoundation, with a simple detector |
