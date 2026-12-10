@@ -43,7 +43,7 @@ type SupportFunction = unsafe extern "C" fn(*mut RawArchive) -> c_int;
 // Raw declarations for the system `libarchive.2.dylib` (macOS ships it in /usr/lib). Symbol names, argument
 // types and return codes follow archive.h and archive_entry.h; the C semantics are documented in the
 // libarchive man pages (archive_read(3), archive_entry(3)). Safe use lives in `ArchiveReader` below.
-#[link(name = "archive.2")]
+#[cfg_attr(target_os = "macos", link(name = "archive.2"))]
 extern "C" {
     fn archive_read_new() -> *mut RawArchive;
     fn archive_read_free(archive: *mut RawArchive) -> c_int;

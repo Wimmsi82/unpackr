@@ -54,3 +54,38 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" Unpackr-*.dmg --title "Unpackr $GITHUB_REF_NAME" --generate-notes
           fi
+
+  test-windows:
+    if: github.ref_type != 'tag'
+    runs-on: windows-latest
+    env:
+      UNPACKR_LIB_DIR: ${{ github.workspace }}\vcpkg_installed\x64-windows-static\lib
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        id: vcpkg
+        with:
+          path: vcpkg_installed
+          key: vcpkg-x64-windows-static-${{ hashFiles('vcpkg.json') }}
+      - name: Install libarchive with vcpkg
+        if: steps.vcpkg.outputs.cache-hit != 'true'
+        # The manifest baseline is usually newer than the vcpkg clone in the runner image.
+        run: |
+          git -C "$env:VCPKG_INSTALLATION_ROOT" fetch origin
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows-static --x-install-root vcpkg_installed
+      - name: Facts
+        run: |
+          Get-ChildItem vcpkg_installed\x64-windows-static\lib
+          Select-String -Path vcpkg_installed\x64-windows-static\include\archive.h -Pattern 'archive_read_open_filenames_w'
+          # Select-String without a match would still exit with code 0.
+          if (-not (Select-String -Path vcpkg_installed\x64-windows-static\include\archive.h -Pattern 'archive_read_open_filenames_w')) { exit 1 }
+      - name: Build test archives
+        run: |
+          New-Item -ItemType Directory probe | Out-Null
+          Set-Content -Path "probe\Größe.txt" -Value "x" -Encoding utf8
+          7z a -tzip -mem=AES256 -pgeheim probe-aes.zip .\probe\*
+          7z a probe.7z .\probe\*
+          python -I -c "import zipfile; z = zipfile.ZipFile('probe-cp850.zip', 'w'); z.writestr('Gr__e.txt', 'x'); z.close(); data = open('probe-cp850.zip', 'rb').read().replace(bytes.fromhex('47725f5f65'), bytes.fromhex('477294e165')); open('probe-cp850.zip', 'wb').write(data)"
+      - name: Probe
+        run: cargo run --release --locked --example libarchive_probe -- probe-aes.zip probe.7z probe-cp850.zip
