@@ -5,6 +5,8 @@
 A small, fast archive extractor for macOS, written in Rust.
 Drop an archive on the window (or use "Open With" in Finder) and Unpackr extracts it next to the original.
 
+<p align="center"><img src="docs/screenshot.png" width="600" alt="Unpackr window with two finished jobs and their safety reports"></p>
+
 ## Install
 
 Download `Unpackr-<version>.dmg` from the [Releases](https://github.com/wimmsi82/unpackr/releases) page, open it and drag Unpackr into
