@@ -69,6 +69,10 @@ Status: the Windows version is built in CI but **has not been released**. No rel
 download. Once one does, it will be a ZIP with `Unpackr.exe` and the license texts of the bundled C libraries. One file, no installer,
 x64 only.
 
+**Untested on real Windows.** The maintainer has no Windows machine. The Windows version passes its automated tests
+on GitHub's Windows runner, but nobody has started the exe and used the window by hand. Expect rough edges. If you try
+it, please open an issue and say what worked and what did not.
+
 - The exe is not signed. SmartScreen will warn on the first start ("Windows protected your PC"). Choose **More info**, then **Run anyway**.
 - Symlinks in an archive are skipped and counted in the safety report ("symlinks skipped"). Hard links inside the archive still work.
 - Names are rewritten so they stay valid and inside the destination: `\` counts as a path separator, `:` becomes `_`
@@ -125,7 +129,7 @@ release. It has not run on a tag yet, so that upload is untested.
 
 ## Status
 
-macOS is released. The Windows version is built in CI, has not been tested by hand yet and is not released.
+macOS is released. The Windows version is built in CI, has never been run by hand on a real Windows machine (see [Windows](#windows)) and is not released.
 
 ## License
 
