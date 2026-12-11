@@ -79,6 +79,8 @@ fn main() -> eframe::Result {
     if checking {
         viewport = viewport.with_active(false);
     }
+    // Only the macOS branch below mutates the options.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()

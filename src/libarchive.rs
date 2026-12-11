@@ -152,7 +152,7 @@ fn open_volumes(raw: *mut RawArchive, volumes: &[PathBuf]) -> Result<c_int, Stri
         })
         .collect::<Result<_, _>>()?;
     // libarchive expects a NULL-terminated array of file names.
-    let mut pointers: Vec<*const u16> = names.iter().map(|name| name.as_ptr()).collect();
+    let mut pointers: Vec<*const u16> = names.iter().map(Vec::as_ptr).collect();
     pointers.push(std::ptr::null());
     // SAFETY: `raw` is a valid handle and `pointers` is NULL-terminated; `names` stays alive until the call returns.
     Ok(unsafe { archive_read_open_filenames_w(raw, pointers.as_ptr(), READ_BLOCK_SIZE) })

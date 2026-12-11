@@ -163,7 +163,7 @@ pub fn read_origin_mark(path: &Path) -> Option<Vec<u8>> {
     (value.len() <= MAX_ORIGIN_MARK).then_some(value)
 }
 
-/// Copies the Mark of the Web onto an extracted file so SmartScreen keeps checking it.
+/// Copies the Mark of the Web onto an extracted file so `SmartScreen` keeps checking it.
 /// Best effort: a failed write is ignored (for example on FAT drives), the file is still extracted.
 /// The open handle is unused here, the stream is written through the path.
 pub fn apply_origin_mark(_file: &File, path: &Path, value: &[u8]) {
