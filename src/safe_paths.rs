@@ -13,7 +13,7 @@ const FINDER_METADATA_FOLDER: &str = "__MACOSX";
 /// Returns `None` if nothing is left or the entry belongs to Finder's `__MACOSX` metadata folder.
 pub fn sanitize(name: &str) -> Option<PathBuf> {
     let parts = clean_parts(name);
-    if parts.is_empty() || parts[0] == FINDER_METADATA_FOLDER {
+    if parts.first().is_none_or(is_finder_folder) {
         return None;
     }
     Some(parts.iter().collect())
@@ -21,16 +21,28 @@ pub fn sanitize(name: &str) -> Option<PathBuf> {
 
 /// True if the name belongs to Finder's `__MACOSX` metadata folder, which `sanitize` skips on purpose.
 pub fn is_finder_metadata(name: &str) -> bool {
-    clean_parts(name).first() == Some(&FINDER_METADATA_FOLDER)
+    clean_parts(name).first().is_some_and(is_finder_folder)
+}
+
+/// True for the name of Finder's metadata folder.
+fn is_finder_folder(part: impl AsRef<str>) -> bool {
+    part.as_ref() == FINDER_METADATA_FOLDER
 }
 
 /// The parts of a name without `.`, `..` and empty parts.
+#[cfg(not(windows))]
 fn clean_parts(name: &str) -> Vec<&str> {
     // Dropping `..` and the leading slash (instead of rejecting) keeps the result inside the work folder
     // by construction; this is the first line of defense against path traversal.
     name.split('/')
         .filter(|part| !matches!(*part, "" | "." | ".."))
         .collect()
+}
+
+/// The parts of a name as Windows accepts them: no `..`, drive letters, device names or trailing dots.
+#[cfg(windows)]
+fn clean_parts(name: &str) -> Vec<String> {
+    crate::win_names::clean_parts(name)
 }
 
 /// Creates every folder of a path below `root` and makes sure none of them is a symlink or a file.
@@ -75,6 +87,10 @@ pub fn create_new_file(wanted: &Path) -> io::Result<(File, PathBuf)> {
     // `create_new` maps to O_EXCL: it fails on an existing file and never follows a symlink at the last
     // path component, so nothing is overwritten and no link can redirect the write.
     options.write(true).create_new(true);
+    // Windows: without FILE_FLAG_OPEN_REPARSE_POINT, `CREATE_NEW` could still follow a dangling symlink
+    // at the last name component.
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
     match options.open(wanted) {
         Ok(file) => Ok((file, wanted.to_path_buf())),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -96,5 +112,25 @@ mod tests {
         assert_eq!(sanitize("/abs/./file"), Some(PathBuf::from("abs/file")));
         assert_eq!(sanitize("__MACOSX/._bild.png"), None);
         assert_eq!(sanitize("../.."), None);
+    }
+
+    /// Pins that a junction inside the work folder is refused and nothing is created behind it.
+    #[cfg(windows)]
+    #[test]
+    fn real_directory_refuses_a_junction() {
+        let root = crate::test_support::workspace("junction-modul");
+        let outside = root.join("draussen");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(root.join("ziel/a")).unwrap();
+        let junction = root.join("ziel/a/tuer");
+        crate::test_support::make_junction(&junction, &outside);
+
+        let result = real_directory(&root.join("ziel"), Path::new("a/tuer/x"));
+        assert!(result.is_err(), "a junction must not count as a real folder");
+        assert_eq!(
+            fs::read_dir(&outside).unwrap().count(),
+            0,
+            "nothing may be created behind it"
+        );
     }
 }

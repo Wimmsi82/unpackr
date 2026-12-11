@@ -6,9 +6,10 @@ use eframe::egui::{self, Align, Align2, Color32, FontId, Layout, RichText, Sense
 
 use crate::app::{App, PromptInput};
 use crate::encoding;
-use crate::placement;
+use crate::platform;
 use crate::queue::{Answer, Job, JobState, Prompt};
 use crate::safety::{human_size, ExpansionCause};
+use crate::ui_settings::REVEAL_BUTTON_LABEL;
 
 /// Edge length of the archive icon in a job row.
 const ICON_SIZE: f32 = 38.0;
@@ -34,7 +35,7 @@ enum Action {
     Cancel(u64),
     /// Remove the finished job with this id from the list.
     Remove(u64),
-    /// Show the extraction result in Finder.
+    /// Show the extraction result in the system file manager (Finder or Explorer).
     Reveal(PathBuf),
     /// Answer the open prompt of the job with this id.
     Answer(u64, Answer),
@@ -108,7 +109,7 @@ fn apply(app: &mut App, action: Action) {
             app.queue.remove(id);
             app.inputs.remove(&id);
         }
-        Action::Reveal(path) => placement::reveal_in_finder(&path),
+        Action::Reveal(path) => platform::reveal(&path),
         Action::Answer(id, answer) => app.queue.answer(id, answer),
         Action::PickDestination(id) => {
             if let Some(folder) = app.ask_destination() {
@@ -191,7 +192,7 @@ fn job_row(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) {
     });
 }
 
-/// Buttons on the right of a row: "Cancel" while active, otherwise remove and, on success, "Show in Finder".
+/// Buttons on the right of a row: "Cancel" while active, otherwise remove and, on success, the button that shows the result (`REVEAL_BUTTON_LABEL`).
 fn row_buttons(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) {
     if job.is_active() {
         if ui.button("Cancel").clicked() {
@@ -203,7 +204,7 @@ fn row_buttons(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) {
         actions.push(Action::Remove(job.id));
     }
     if let JobState::Done { path, .. } = &job.state {
-        if ui.button("Show in Finder").clicked() {
+        if ui.button(REVEAL_BUTTON_LABEL).clicked() {
             actions.push(Action::Reveal(path.clone()));
         }
     }
@@ -334,7 +335,7 @@ fn not_writable_prompt(ui: &mut egui::Ui, job: &Job, actions: &mut Vec<Action>) 
     ui.horizontal(|ui| {
         stop_button(ui, job, actions);
         if ui.button("Extract to Desktop").clicked() {
-            actions.push(Action::Answer(job.id, Answer::Destination(placement::desktop_dir())));
+            actions.push(Action::Answer(job.id, Answer::Destination(platform::desktop_dir())));
         }
         if ui.button("Other Folder …").clicked() {
             actions.push(Action::PickDestination(job.id));

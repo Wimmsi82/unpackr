@@ -1,8 +1,6 @@
 //! The safety report of an extraction: what an archive tried to do and what Unpackr did about it,
 //! plus the limit that detects archive bombs. Pure data and helpers, no I/O.
 
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 
 // Real archives rarely expand beyond a few hundred times and rarely past a gigabyte unprompted. Both limits must
@@ -16,6 +14,11 @@ const BOMB_MAX_ENTRIES: u64 = 1_000_000;
 const BOMB_REASK_FACTOR: u64 = 10;
 // Permission bits that make a file runnable (owner, group, other).
 const EXECUTE_BITS: u32 = 0o111;
+// File extensions Windows runs or that carry code into a program (scripts, installers, shortcuts).
+#[cfg(windows)]
+const EXECUTABLE_EXTENSIONS: [&str; 11] = [
+    "exe", "com", "bat", "cmd", "scr", "msi", "ps1", "vbs", "js", "lnk", "pif",
+];
 
 /// What an archive tried to do. Counts only; the details would not fit a job row.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,6 +35,8 @@ pub struct SafetyReport {
     pub executables: u64,
     /// Device nodes, fifos and sockets, which are never written.
     pub special_skipped: u64,
+    /// Symlinks that were not created because the platform build does not create them.
+    pub skipped_symlinks: u64,
     /// Uncompressed bytes written.
     pub written_bytes: u64,
 }
@@ -39,7 +44,7 @@ pub struct SafetyReport {
 impl SafetyReport {
     /// Sum of the risk counters. Executables are informational and not part of it.
     pub fn findings(&self) -> u64 {
-        self.rewritten_paths + self.outside_links + self.refused_links + self.special_skipped
+        self.rewritten_paths + self.outside_links + self.refused_links + self.special_skipped + self.skipped_symlinks
     }
 
     /// One short line for the job row, for example "12 items · 3 executables · nothing flagged".
@@ -61,6 +66,7 @@ impl SafetyReport {
             (self.outside_links, "link points outside", "links point outside"),
             (self.refused_links, "hard link refused", "hard links refused"),
             (self.special_skipped, "special file skipped", "special files skipped"),
+            (self.skipped_symlinks, "symlink skipped", "symlinks skipped"),
         ];
         for (count, singular, plural) in notes {
             if count > 0 {
@@ -115,8 +121,15 @@ impl ExpansionLimit {
 }
 
 /// True if the decoded entry name has a `..` part or a leading `/`, so sanitizing changes where it lands.
+#[cfg(not(windows))]
 pub fn name_was_rewritten(raw_name: &str) -> bool {
     raw_name.starts_with('/') || raw_name.split('/').any(|part| part == "..")
+}
+
+/// True if cleaning the decoded entry name for Windows changes where it lands or what it is called.
+#[cfg(windows)]
+pub fn name_was_rewritten(raw_name: &str) -> bool {
+    crate::win_names::was_rewritten(raw_name)
 }
 
 /// True if a symlink at `entry_relative` (below the extraction root) points to an absolute path or climbs
@@ -124,7 +137,7 @@ pub fn name_was_rewritten(raw_name: &str) -> bool {
 pub fn link_points_outside(entry_relative: &Path, target: &[u8]) -> bool {
     // Depth of the folder the link lives in; `..` steps back up from there.
     let mut depth = entry_relative.parent().map_or(0, |parent| parent.components().count());
-    for component in Path::new(OsStr::from_bytes(target)).components() {
+    for component in Path::new(&*String::from_utf8_lossy(target)).components() {
         match component {
             Component::Normal(_) => depth += 1,
             Component::ParentDir if depth == 0 => return true,
@@ -136,9 +149,25 @@ pub fn link_points_outside(entry_relative: &Path, target: &[u8]) -> bool {
     false
 }
 
-/// True if any execute bit is set in the archive's permission bits.
-pub fn is_executable(permissions: u32) -> bool {
+/// True if any execute bit is set in the archive's permission bits. The name is unused here.
+#[cfg(not(windows))]
+pub fn is_executable(permissions: u32, _name: &str) -> bool {
     permissions & EXECUTE_BITS != 0
+}
+
+/// True if the archive's permission bits or the file extension make the file runnable on Windows.
+/// Zip files made on Windows carry no permission bits, so the extension decides there.
+#[cfg(windows)]
+pub fn is_executable(permissions: u32, name: &str) -> bool {
+    let runnable_extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            EXECUTABLE_EXTENSIONS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(extension))
+        });
+    permissions & EXECUTE_BITS != 0 || runnable_extension
 }
 
 /// Size in the units Finder uses (powers of 1000), one decimal from MB upwards: "3 MB", "1.2 GB".

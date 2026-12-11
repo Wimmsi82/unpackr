@@ -11,7 +11,6 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
@@ -19,6 +18,7 @@ use std::time::{Duration, SystemTime};
 use crate::extract::ExtractError;
 use crate::libarchive::{ArchiveReader, Block, EntryInfo, EntryKind, PasswordProvider};
 use crate::placement;
+use crate::platform;
 use crate::queue::{Answer, JobLink, Prompt};
 use crate::safe_paths;
 use crate::safety::{self, ExpansionLimit, SafetyReport};
@@ -115,7 +115,7 @@ impl<'a> Unpacker<'a> {
             chosen_encoding: None,
             ignore_errors: false,
             had_errors: false,
-            quarantine: placement::read_quarantine(&volumes[0]),
+            quarantine: platform::read_origin_mark(&volumes[0]),
             archive_size,
             directory_times: Vec::new(),
             report: SafetyReport::default(),
@@ -282,8 +282,8 @@ impl<'a> Unpacker<'a> {
                 return Err(message);
             }
         };
-        self.report.executables += u64::from(safety::is_executable(entry.permissions));
-        self.finish_file(&file, entry);
+        self.report.executables += u64::from(safety::is_executable(entry.permissions, &item));
+        self.finish_file(&file, &path, entry);
         Ok(())
     }
 
@@ -333,18 +333,19 @@ impl<'a> Unpacker<'a> {
         Ok(())
     }
 
-    /// Applies date, quarantine mark and permissions. If one fails, the file is still usable, so errors are ignored.
-    fn finish_file(&self, file: &File, entry: &EntryInfo) {
+    /// Applies origin mark, date and permissions. If one fails, the file is still usable, so errors are ignored.
+    fn finish_file(&self, file: &File, path: &Path, entry: &EntryInfo) {
+        // The origin mark comes before the date: on Windows, writing the mark stream changes the modification time.
+        if let Some(value) = &self.quarantine {
+            platform::apply_origin_mark(file, path, value);
+        }
         if let Some(time) = entry_time(entry) {
             let _ = file.set_modified(time);
-        }
-        if let Some(value) = &self.quarantine {
-            placement::apply_quarantine(file, value);
         }
         // 0 means "not stored in the archive": keep the default rights then.
         if entry.permissions != 0 {
             let mode = (entry.permissions & PERMISSION_MASK) | OWNER_ACCESS;
-            let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+            platform::set_file_mode(file, mode);
         }
     }
 

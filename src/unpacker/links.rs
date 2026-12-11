@@ -5,14 +5,13 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use super::Unpacker;
 use crate::extract::ExtractError;
 use crate::libarchive::EntryInfo;
 use crate::placement;
+use crate::platform;
 use crate::queue::JobLink;
 use crate::safe_paths;
 use crate::safety;
@@ -21,6 +20,8 @@ use crate::safety;
 const CANCEL_CHECK_INTERVAL: usize = 1024;
 
 /// A symlink this job created, kept until all entries are written so its real destination can be judged.
+// Windows creates no symlinks, so nothing constructs this type there.
+#[cfg_attr(windows, allow(dead_code))]
 pub(super) struct CreatedLink {
     /// Where the link was created on disk.
     path: PathBuf,
@@ -47,14 +48,10 @@ pub(super) struct CreatedItems {
 }
 
 impl CreatedItems {
-    /// Remembers the item at `name` with the identity from `metadata`; a name already known is kept as is.
-    fn record(&mut self, name: OsString, metadata: &fs::Metadata) {
+    /// Remembers the item at `name` with the identity `(device, inode)`; a name already known is kept as is.
+    fn record(&mut self, name: OsString, (device, inode): (u64, u64)) {
         if self.names.insert(name.clone()) {
-            self.items.push(CreatedItem {
-                name,
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            });
+            self.items.push(CreatedItem { name, device, inode });
         }
     }
 
@@ -79,12 +76,12 @@ impl CreatedItems {
     fn remove_from(&self, root: &Path) {
         for item in &self.items {
             let path = root.join(&item.name);
+            if platform::identity(&path).ok() != Some((item.device, item.inode)) {
+                continue;
+            }
             let Ok(metadata) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if (metadata.dev(), metadata.ino()) != (item.device, item.inode) {
-                continue;
-            }
             let _ = if metadata.is_dir() {
                 fs::remove_dir_all(&path)
             } else {
@@ -121,16 +118,26 @@ impl Unpacker<'_> {
     /// Creates a symlink. The target is stored unchanged. Later entries cannot write through it: every path
     /// the unpacker writes to or links from is resolved with `safe_paths`, which refuses symlinked folders.
     /// Where it really leads is judged after the last entry, in [`Self::count_outside_links`].
+    #[cfg(unix)]
     pub(super) fn make_symlink(&mut self, entry: &EntryInfo, relative: &Path) -> io::Result<()> {
         let target = link_target(entry)?;
         let path = placement::unique_path(&self.create_parent(relative)?);
-        std::os::unix::fs::symlink(OsStr::from_bytes(target), &path)?;
+        platform::create_symlink(target, &path)?;
         self.note_created(&path);
         self.created_links.push(CreatedLink {
             path,
             relative: relative.to_path_buf(),
             target: target.to_vec(),
         });
+        Ok(())
+    }
+
+    /// Windows build: creates nothing, because links need developer mode or admin rights and Unix targets are
+    /// meaningless here. The skipped link is counted in the safety report.
+    #[cfg(windows)]
+    #[allow(clippy::unnecessary_wraps)] // same signature as the Unix version
+    pub(super) fn make_symlink(&mut self, _entry: &EntryInfo, _relative: &Path) -> io::Result<()> {
+        self.report.skipped_symlinks += 1;
         Ok(())
     }
 
@@ -218,8 +225,8 @@ impl Unpacker<'_> {
         if path.parent() != Some(self.root) {
             return;
         }
-        if let (Some(name), Ok(metadata)) = (path.file_name(), fs::symlink_metadata(path)) {
-            self.created.record(name.to_os_string(), &metadata);
+        if let (Some(name), Ok(identity)) = (path.file_name(), platform::identity(path)) {
+            self.created.record(name.to_os_string(), identity);
         }
     }
 

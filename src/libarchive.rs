@@ -1,18 +1,29 @@
-//! Thin, safe wrapper around macOS's system libarchive.
+//! Thin, safe wrapper around the system libarchive.
 //! It reads entry headers and contents; writing to disk happens in `unpacker.rs`.
 
+mod ffi;
+
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
-// Return codes of libarchive's `ARCHIVE_*` macros (archive.h).
-const ARCHIVE_EOF: c_int = 1;
-const ARCHIVE_OK: c_int = 0;
-const ARCHIVE_RETRY: c_int = -10;
-const ARCHIVE_WARN: c_int = -20;
-// `archive_format()` returns the format family in the upper bits and a variant in the lower ones.
-const FORMAT_BASE_MASK: c_int = 0x00ff_0000;
-const FORMAT_RAW: c_int = 0x9_0000;
+use crate::platform;
+#[cfg(not(windows))]
+use ffi::archive_read_open_filenames;
+#[cfg(windows)]
+use ffi::archive_read_open_filenames_w;
+use ffi::{
+    archive_entry_filetype, archive_entry_hardlink, archive_entry_mtime, archive_entry_mtime_is_set,
+    archive_entry_pathname, archive_entry_pathname_utf8, archive_entry_perm, archive_entry_size, archive_entry_symlink,
+    archive_error_string, archive_filter_bytes, archive_filter_count, archive_format, archive_read_add_passphrase,
+    archive_read_data_block, archive_read_free, archive_read_new, archive_read_next_header,
+    archive_read_set_passphrase_callback, archive_read_support_filter_all, archive_read_support_format_7zip,
+    archive_read_support_format_ar, archive_read_support_format_cab, archive_read_support_format_cpio,
+    archive_read_support_format_iso9660, archive_read_support_format_lha, archive_read_support_format_rar,
+    archive_read_support_format_rar5, archive_read_support_format_raw, archive_read_support_format_tar,
+    archive_read_support_format_warc, archive_read_support_format_xar, archive_read_support_format_zip, RawArchive,
+    RawEntry, SupportFunction, ARCHIVE_EOF, ARCHIVE_OK, ARCHIVE_RETRY, ARCHIVE_WARN, FORMAT_BASE_MASK, FORMAT_RAW,
+};
+
 // POSIX `st_mode` file type bits, as returned by `archive_entry_filetype()`.
 const FILE_TYPE_MASK: u16 = 0o170_000;
 const TYPE_REGULAR: u16 = 0o100_000;
@@ -22,77 +33,6 @@ const TYPE_SYMLINK: u16 = 0o120_000;
 const READ_BLOCK_SIZE: usize = 1024 * 1024;
 // libarchive asks for a retry on transient read errors. Without a cap a broken archive would hang forever.
 const MAX_RETRIES: usize = 8;
-
-/// Opaque handle for libarchive's `struct archive`.
-#[repr(C)]
-struct RawArchive {
-    _private: [u8; 0],
-}
-
-/// Opaque handle for libarchive's `struct archive_entry`.
-#[repr(C)]
-struct RawEntry {
-    _private: [u8; 0],
-}
-
-/// C callback that supplies a passphrase for an encrypted archive.
-type PassphraseCallback = unsafe extern "C" fn(*mut RawArchive, *mut c_void) -> *const c_char;
-/// One of the `archive_read_support_format_*` registration functions.
-type SupportFunction = unsafe extern "C" fn(*mut RawArchive) -> c_int;
-
-// Raw declarations for the system `libarchive.2.dylib` (macOS ships it in /usr/lib). Symbol names, argument
-// types and return codes follow archive.h and archive_entry.h; the C semantics are documented in the
-// libarchive man pages (archive_read(3), archive_entry(3)). Safe use lives in `ArchiveReader` below.
-#[link(name = "archive.2")]
-extern "C" {
-    fn archive_read_new() -> *mut RawArchive;
-    fn archive_read_free(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_filter_all(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_7zip(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_ar(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_cab(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_cpio(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_iso9660(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_lha(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_rar(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_rar5(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_raw(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_tar(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_warc(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_xar(archive: *mut RawArchive) -> c_int;
-    fn archive_read_support_format_zip(archive: *mut RawArchive) -> c_int;
-    fn archive_read_add_passphrase(archive: *mut RawArchive, passphrase: *const c_char) -> c_int;
-    fn archive_read_set_passphrase_callback(
-        archive: *mut RawArchive,
-        client_data: *mut c_void,
-        callback: Option<PassphraseCallback>,
-    ) -> c_int;
-    fn archive_read_open_filenames(
-        archive: *mut RawArchive,
-        filenames: *const *const c_char,
-        block_size: usize,
-    ) -> c_int;
-    fn archive_read_next_header(archive: *mut RawArchive, entry: *mut *mut RawEntry) -> c_int;
-    fn archive_read_data_block(
-        archive: *mut RawArchive,
-        buffer: *mut *const c_void,
-        size: *mut usize,
-        offset: *mut i64,
-    ) -> c_int;
-    fn archive_error_string(archive: *mut RawArchive) -> *const c_char;
-    fn archive_format(archive: *mut RawArchive) -> c_int;
-    fn archive_filter_count(archive: *mut RawArchive) -> c_int;
-    fn archive_filter_bytes(archive: *mut RawArchive, index: c_int) -> i64;
-    fn archive_entry_pathname(entry: *mut RawEntry) -> *const c_char;
-    fn archive_entry_pathname_utf8(entry: *mut RawEntry) -> *const c_char;
-    fn archive_entry_size(entry: *mut RawEntry) -> i64;
-    fn archive_entry_filetype(entry: *mut RawEntry) -> u16;
-    fn archive_entry_perm(entry: *mut RawEntry) -> u16;
-    fn archive_entry_mtime(entry: *mut RawEntry) -> i64;
-    fn archive_entry_mtime_is_set(entry: *mut RawEntry) -> c_int;
-    fn archive_entry_symlink(entry: *mut RawEntry) -> *const c_char;
-    fn archive_entry_hardlink(entry: *mut RawEntry) -> *const c_char;
-}
 
 // Deliberately without mtree and "empty": both would accept plain text files and empty files as archives.
 const FORMATS: [SupportFunction; 13] = [
@@ -181,12 +121,41 @@ unsafe extern "C" fn passphrase_trampoline(_archive: *mut RawArchive, client_dat
     }
 }
 
-/// Sets the character environment to UTF-8 so libarchive can return Unicode names from 7z and RAR.
-pub fn use_utf8_locale() {
-    // SAFETY: both arguments are valid; the C string literal is NUL-terminated and static.
-    unsafe {
-        libc::setlocale(libc::LC_CTYPE, c"en_US.UTF-8".as_ptr());
-    }
+/// Opens the volumes with libarchive's narrow-name call, handing over the raw bytes of each path.
+/// Returns libarchive's code, or "Invalid file path" if a path contains a NUL byte.
+#[cfg(not(windows))]
+fn open_volumes(raw: *mut RawArchive, volumes: &[PathBuf]) -> Result<c_int, String> {
+    let names: Vec<CString> = volumes
+        .iter()
+        .map(|path| CString::new(platform::path_bytes(path)).map_err(|_| "Invalid file path".to_string()))
+        .collect::<Result<_, _>>()?;
+    // libarchive expects a NULL-terminated array of file names.
+    let mut pointers: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+    pointers.push(std::ptr::null());
+    // SAFETY: `raw` is a valid handle and `pointers` is NULL-terminated; `names` stays alive until the call returns.
+    Ok(unsafe { archive_read_open_filenames(raw, pointers.as_ptr(), READ_BLOCK_SIZE) })
+}
+
+/// Opens the volumes with libarchive's wide-name call, because a Windows path need not be valid UTF-8.
+/// Returns libarchive's code, or "Invalid file path" if a path contains a NUL character.
+#[cfg(windows)]
+fn open_volumes(raw: *mut RawArchive, volumes: &[PathBuf]) -> Result<c_int, String> {
+    let names: Vec<Vec<u16>> = volumes
+        .iter()
+        .map(|path| {
+            let wide = platform::path_wide(path);
+            // The last unit is the terminator; any earlier NUL would cut the name short.
+            if wide[..wide.len() - 1].contains(&0) {
+                return Err("Invalid file path".to_string());
+            }
+            Ok(wide)
+        })
+        .collect::<Result<_, _>>()?;
+    // libarchive expects a NULL-terminated array of file names.
+    let mut pointers: Vec<*const u16> = names.iter().map(Vec::as_ptr).collect();
+    pointers.push(std::ptr::null());
+    // SAFETY: `raw` is a valid handle and `pointers` is NULL-terminated; `names` stays alive until the call returns.
+    Ok(unsafe { archive_read_open_filenames_w(raw, pointers.as_ptr(), READ_BLOCK_SIZE) })
 }
 
 impl<'a> ArchiveReader<'a> {
@@ -196,14 +165,6 @@ impl<'a> ArchiveReader<'a> {
         known_password: Option<&str>,
         provider: PasswordProvider<'a>,
     ) -> Result<Self, String> {
-        let names: Vec<CString> = volumes
-            .iter()
-            .map(|path| CString::new(path.as_os_str().as_bytes()).map_err(|_| "Invalid file path".to_string()))
-            .collect::<Result<_, _>>()?;
-        // libarchive expects a NULL-terminated array of file names.
-        let mut pointers: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
-        pointers.push(std::ptr::null());
-
         // SAFETY: `archive_read_new` has no preconditions; a null result is handled right below.
         let raw = unsafe { archive_read_new() };
         if raw.is_null() {
@@ -232,8 +193,7 @@ impl<'a> ArchiveReader<'a> {
             raw,
             _passphrase: passphrase,
         };
-        // SAFETY: `raw` is valid and `pointers` is NULL-terminated; `names` stays alive until the call returns.
-        let code = unsafe { archive_read_open_filenames(raw, pointers.as_ptr(), READ_BLOCK_SIZE) };
+        let code = open_volumes(raw, volumes)?;
         // A warning on open is not fatal; the archive is still readable.
         if code != ARCHIVE_OK && code != ARCHIVE_WARN {
             return Err(reader.last_error());
