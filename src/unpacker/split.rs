@@ -7,7 +7,7 @@ use std::path::Path;
 use super::{progress_fraction, Summary, Unpacker, COPY_BUFFER_SIZE};
 use crate::extract::ExtractError;
 use crate::formats;
-use crate::placement;
+use crate::platform;
 use crate::queue::JobLink;
 use crate::safe_paths;
 
@@ -56,7 +56,7 @@ impl Unpacker<'_> {
             }
         }
         if let Some(value) = &self.quarantine {
-            placement::apply_quarantine(&file, value);
+            platform::apply_origin_mark(&file, &path, value);
         }
         Ok(())
     }

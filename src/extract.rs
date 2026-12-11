@@ -2,12 +2,12 @@
 //! check the destination, extract, place the result, set the date, then Trash and Finder.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::formats;
 use crate::placement;
+use crate::platform;
 use crate::queue::{Answer, JobLink, Prompt};
 use crate::safety::{ExpansionLimit, SafetyReport};
 use crate::settings::{FolderDate, FolderMode, Settings};
@@ -98,7 +98,7 @@ fn writable_destination(requested: &Path, link: &JobLink) -> Result<PathBuf, Ext
     loop {
         // A freshly chosen folder may not exist yet. If creating it fails, the writability check below catches it.
         let _ = fs::create_dir_all(&destination);
-        if placement::is_writable(&destination) {
+        if platform::is_writable(&destination) {
             return Ok(destination);
         }
         match link.ask(Prompt::NotWritable) {
@@ -127,7 +127,7 @@ fn place_result(
         let name = &summary.top_level[0];
         // `unique_path` picks a free name so an existing item in the destination is never replaced.
         let target = placement::unique_path(&destination.join(name));
-        fs::rename(temp_dir.join(name), &target)?;
+        rename_patiently(&temp_dir.join(name), &target)?;
         fs::remove_dir_all(temp_dir)?;
         if settings.change_date_of_items {
             let time = if copy_date {
@@ -141,13 +141,39 @@ fn place_result(
     }
 
     let target = placement::unique_path(&destination.join(formats::archive_base_name(archive)));
-    fs::rename(temp_dir, &target)?;
+    rename_patiently(temp_dir, &target)?;
     // The result folder gets normal, fixed rights regardless of how the temporary folder was created.
-    fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
+    platform::set_folder_mode(&target, 0o755)?;
     if copy_date {
         set_date(&target, archive_time);
     }
     Ok(target)
+}
+
+/// Renames through `platform::rename_no_replace`, which refuses an existing target on Windows only. There a
+/// virus scanner or the indexer may hold the freshly written entry for a moment, so a refused rename is
+/// retried a few times.
+fn rename_patiently(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    const ATTEMPTS: u32 = 5;
+    #[cfg(not(windows))]
+    const ATTEMPTS: u32 = 1;
+    let mut attempt = 1;
+    loop {
+        match platform::rename_no_replace(from, to) {
+            Err(error) if attempt < ATTEMPTS && is_transient_lock(&error) => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
+/// Whether a rename failed because another process briefly holds the entry: access denied, or the Windows
+/// sharing violation (code 32), which std does not map to `PermissionDenied`.
+fn is_transient_lock(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied || error.raw_os_error() == Some(32)
 }
 
 /// Sets the modification date; a failure is only logged because the extracted content is still fine.
@@ -173,12 +199,12 @@ fn direct_result(destination: &Path, summary: &Summary) -> PathBuf {
 fn after_success(settings: &Settings, volumes: &[PathBuf], result: &Path, had_errors: bool) {
     if settings.trash_archive && !had_errors {
         for volume in volumes {
-            if let Err(error) = placement::move_to_trash(volume) {
+            if let Err(error) = platform::move_to_trash(volume) {
                 eprintln!("Could not move {} to the Trash: {error}", volume.display());
             }
         }
     }
     if settings.reveal_item {
-        placement::reveal_in_finder(result);
+        platform::reveal(result);
     }
 }

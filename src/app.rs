@@ -7,10 +7,12 @@ use eframe::egui;
 
 use crate::encoding;
 use crate::extract::ExtractRequest;
+#[cfg(target_os = "macos")]
+use crate::finder_open;
 use crate::queue::Queue;
 use crate::safety::ExpansionLimit;
 use crate::settings::{DestinationMode, Settings};
-use crate::{finder_open, ui_settings, ui_tasks, Arguments};
+use crate::{ui_settings, ui_tasks, Arguments};
 
 // Frame number at which `--screenshot` captures; gives egui time to lay out and load fonts first.
 const SCREENSHOT_FRAME: u32 = 120;
@@ -66,6 +68,7 @@ impl App {
     /// Builds the window and queues archives passed on the command line.
     /// In check mode the default settings apply and nothing is saved.
     pub fn new(context: &eframe::CreationContext, arguments: Arguments) -> App {
+        #[cfg(target_os = "macos")]
         finder_open::set_waker(context.egui_ctx.clone());
         let settings = if arguments.screenshot.is_some() {
             Settings::default()
@@ -212,6 +215,7 @@ impl eframe::App for App {
         // `request_repaint`, so polling here sees their results in the next frame.
         self.queue.poll();
         self.take_dropped_files(context);
+        #[cfg(target_os = "macos")]
         self.add_archives(finder_open::take_pending());
         tab_bar(self, context);
         if self.tab == Tab::Tasks {

@@ -1,29 +1,16 @@
-//! Helpers around destinations: temp folders, unique names, modified dates, trash, Finder and the quarantine flag.
+//! Helpers around destinations: temp folders, unique names and modified dates.
 
-use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Extended attribute macOS sets on downloaded files.
-const QUARANTINE_ATTRIBUTE: &std::ffi::CStr = c"com.apple.quarantine";
+use crate::platform;
+
 /// Name prefix of the hidden staging folder inside the destination.
 const TEMP_FOLDER_PREFIX: &str = ".UnpackrTemp";
 /// Upper bound for leftover staging folders (crashed runs) before giving up.
 const MAX_TEMP_FOLDERS: u32 = 1000;
-
-/// The user's home folder from `$HOME`, falling back to the filesystem root.
-pub fn home_dir() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from("/"), PathBuf::from)
-}
-
-/// The user's Desktop, the default destination.
-pub fn desktop_dir() -> PathBuf {
-    home_dir().join("Desktop")
-}
 
 /// Creates a hidden staging folder inside the destination and returns its path.
 /// Fails if the destination is not writable or all numbered names are taken.
@@ -70,71 +57,7 @@ pub fn set_modified(path: &Path, time: SystemTime) -> io::Result<()> {
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Ok(());
     }
-    File::open(path)?.set_modified(time)
-}
-
-/// True if the user may write into the folder. Uses `access(2)`, which honors ACLs.
-/// Returns false for paths containing a NUL byte.
-pub fn is_writable(directory: &Path) -> bool {
-    let Ok(path) = CString::new(directory.as_os_str().as_bytes()) else {
-        return false;
-    };
-    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
-}
-
-/// Moves a file into the user's Trash, renaming on a name clash.
-// Limitation: plain move to ~/.Trash, no "Put Back" in Finder, startup volume only.
-// If more is needed, switch to NSFileManager.trashItem.
-pub fn move_to_trash(path: &Path) -> io::Result<()> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("Path without file name"))?;
-    fs::rename(path, unique_path(&home_dir().join(".Trash").join(name)))
-}
-
-/// Reveals the item in Finder. A failure is only logged, the extraction stays valid.
-pub fn reveal_in_finder(path: &Path) {
-    if let Err(error) = std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn() {
-        eprintln!("Finder could not reveal {}: {error}", path.display());
-    }
-}
-
-/// Reads the quarantine flag macOS attaches to downloaded files.
-/// Returns `None` if the file has no flag or it cannot be read.
-pub fn read_quarantine(path: &Path) -> Option<Vec<u8>> {
-    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
-    // 256 bytes is ample: the flag is a short "flags;time;agent;uuid" string.
-    let mut value = vec![0u8; 256];
-    let length = unsafe {
-        libc::getxattr(
-            path.as_ptr(),
-            QUARANTINE_ATTRIBUTE.as_ptr(),
-            value.as_mut_ptr().cast(),
-            value.len(),
-            0,
-            0,
-        )
-    };
-    if length <= 0 {
-        return None;
-    }
-    value.truncate(length.cast_unsigned());
-    Some(value)
-}
-
-/// Copies the quarantine flag onto an extracted file so Gatekeeper keeps checking it.
-/// Best effort: a failed `fsetxattr` is ignored, the file is still extracted.
-pub fn apply_quarantine(file: &File, value: &[u8]) {
-    unsafe {
-        libc::fsetxattr(
-            file.as_raw_fd(),
-            QUARANTINE_ATTRIBUTE.as_ptr(),
-            value.as_ptr().cast(),
-            value.len(),
-            0,
-            0,
-        );
-    }
+    platform::open_for_times(path)?.set_modified(time)
 }
 
 #[cfg(test)]

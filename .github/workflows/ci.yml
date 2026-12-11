@@ -63,6 +63,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: actions/cache@v4
         id: vcpkg
         with:
@@ -75,20 +77,105 @@ jobs:
         run: |
           $baseline = (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
           git -C "$env:VCPKG_INSTALLATION_ROOT" fetch origin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C "$env:VCPKG_INSTALLATION_ROOT" checkout --detach $baseline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows-static --x-install-root vcpkg_installed
+          exit $LASTEXITCODE
       - name: Facts
         run: |
           Get-ChildItem vcpkg_installed\x64-windows-static\lib
           Select-String -Path vcpkg_installed\x64-windows-static\include\archive.h -Pattern 'archive_read_open_filenames_w'
           # Select-String without a match would still exit with code 0.
           if (-not (Select-String -Path vcpkg_installed\x64-windows-static\include\archive.h -Pattern 'archive_read_open_filenames_w')) { exit 1 }
-      - name: Build test archives
+      - name: Clippy
+        run: cargo clippy --release --locked -- -W clippy::pedantic
+      - name: Test
+        run: cargo test --release --locked
+      # Package probe: builds the same ZIP as release-windows on every branch run, so the exe can be tested by hand before a tag.
+      - name: Build
+        run: cargo build --release --locked
+      - name: Build package
+        # Folder dist holds the exe, the MIT license and the license texts of the statically linked vcpkg ports.
         run: |
-          New-Item -ItemType Directory probe | Out-Null
-          Set-Content -Path "probe\Größe.txt" -Value "x" -Encoding utf8
-          7z a -tzip -mem=AES256 -pgeheim probe-aes.zip .\probe\*
-          7z a probe.7z .\probe\*
-          python -I -c "import zipfile; z = zipfile.ZipFile('probe-cp850.zip', 'w'); z.writestr('Gr__e.txt', 'x'); z.close(); data = open('probe-cp850.zip', 'rb').read().replace(bytes.fromhex('47725f5f65'), bytes.fromhex('477294e165')); open('probe-cp850.zip', 'wb').write(data)"
-      - name: Probe
-        run: cargo run --release --locked --example libarchive_probe -- probe-aes.zip probe.7z probe-cp850.zip
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $version) { throw 'No version found in Cargo.toml' }
+          $share = 'vcpkg_installed\x64-windows-static\share'
+          if (-not (Test-Path "$share\libarchive\copyright")) { throw 'libarchive copyright file not found' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target\release\unpackr.exe dist\Unpackr.exe
+          Copy-Item LICENSE dist\LICENSE
+          $texts = Get-ChildItem $share -Directory | Sort-Object Name | ForEach-Object {
+            $file = Join-Path $_.FullName 'copyright'
+            if (Test-Path $file) { "===== $($_.Name) =====`r`n" + (Get-Content $file -Raw) }
+          }
+          Set-Content -Path dist\THIRD-PARTY-LICENSES.txt -Value ($texts -join "`r`n`r`n") -Encoding utf8
+          Compress-Archive -Path dist\* -DestinationPath "Unpackr-$version-windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unpackr-windows-x64
+          path: Unpackr-*-windows-x64.zip
+          if-no-files-found: error
+
+  release-windows:
+    # Runs after the macOS release job, even if that one failed, so two jobs never create the same release at once.
+    needs: release
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      UNPACKR_LIB_DIR: ${{ github.workspace }}\vcpkg_installed\x64-windows-static\lib
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        id: vcpkg
+        with:
+          path: vcpkg_installed
+          key: vcpkg-x64-windows-static-${{ hashFiles('vcpkg.json') }}
+      - name: Install libarchive with vcpkg
+        if: steps.vcpkg.outputs.cache-hit != 'true'
+        # Same checkout of the pinned baseline as in test-windows. pwsh only reports the last native exit code, so check each.
+        run: |
+          $baseline = (Get-Content vcpkg.json | ConvertFrom-Json).'builtin-baseline'
+          git -C "$env:VCPKG_INSTALLATION_ROOT" fetch origin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C "$env:VCPKG_INSTALLATION_ROOT" checkout --detach $baseline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet x64-windows-static --x-install-root vcpkg_installed
+          exit $LASTEXITCODE
+      - name: Check tag matches Cargo.toml version
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version" }
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Build package
+        # Folder dist holds the exe, the MIT license and the license texts of the statically linked vcpkg ports.
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          if (-not $version) { throw 'No version found in Cargo.toml' }
+          $share = 'vcpkg_installed\x64-windows-static\share'
+          if (-not (Test-Path "$share\libarchive\copyright")) { throw 'libarchive copyright file not found' }
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target\release\unpackr.exe dist\Unpackr.exe
+          Copy-Item LICENSE dist\LICENSE
+          $texts = Get-ChildItem $share -Directory | Sort-Object Name | ForEach-Object {
+            $file = Join-Path $_.FullName 'copyright'
+            if (Test-Path $file) { "===== $($_.Name) =====`r`n" + (Get-Content $file -Raw) }
+          }
+          Set-Content -Path dist\THIRD-PARTY-LICENSES.txt -Value ($texts -join "`r`n`r`n") -Encoding utf8
+          Compress-Archive -Path dist\* -DestinationPath "Unpackr-$version-windows-x64.zip"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # If the release already exists (created by the macOS job or by hand), only the ZIP is added or replaced.
+        run: |
+          $zip = "Unpackr-$($env:GITHUB_REF_NAME.Substring(1))-windows-x64.zip"
+          gh release view $env:GITHUB_REF_NAME *> $null; if ($LASTEXITCODE -eq 0) { gh release upload $env:GITHUB_REF_NAME $zip --clobber } else { gh release create $env:GITHUB_REF_NAME $zip --title "Unpackr $env:GITHUB_REF_NAME" --generate-notes }; exit $LASTEXITCODE
