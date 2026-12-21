@@ -1,6 +1,6 @@
-//! Character sets for file names: conversion via CoreFoundation and a simple detection with a confidence value.
+//! Character sets for file names: conversion (legacy sets via the platform layer) and a simple detection with a confidence value.
 
-use std::ffi::c_void;
+use crate::platform;
 
 /// CoreFoundation id for UTF-8.
 pub const UTF8: u32 = 0x0800_0100;
@@ -33,67 +33,12 @@ pub const ENCODINGS: [(u32, &str); 18] = [
     (0x0940, "Korean (EUC)"),
 ];
 
-/// Mirror of CoreFoundation's `CFRange`.
-#[repr(C)]
-struct CFRange {
-    location: isize,
-    length: isize,
-}
-
-#[link(name = "CoreFoundation", kind = "framework")]
-extern "C" {
-    fn CFStringCreateWithBytes(
-        allocator: *const c_void,
-        bytes: *const u8,
-        length: isize,
-        encoding: u32,
-        is_external: u8,
-    ) -> *const c_void;
-    fn CFStringGetLength(string: *const c_void) -> isize;
-    fn CFStringGetBytes(
-        string: *const c_void,
-        range: CFRange,
-        encoding: u32,
-        loss_byte: u8,
-        is_external: u8,
-        buffer: *mut u8,
-        capacity: isize,
-        used: *mut isize,
-    ) -> isize;
-    fn CFRelease(object: *const c_void);
-}
-
 /// Converts bytes in the given character set to text. `None` if the bytes are invalid there.
 pub fn decode(bytes: &[u8], encoding: u32) -> Option<String> {
     if encoding == UTF8 {
         return std::str::from_utf8(bytes).ok().map(str::to_string);
     }
-    unsafe {
-        let string = CFStringCreateWithBytes(std::ptr::null(), bytes.as_ptr(), bytes.len().cast_signed(), encoding, 0);
-        if string.is_null() {
-            return None;
-        }
-        let range = CFRange {
-            location: 0,
-            length: CFStringGetLength(string),
-        };
-        // One UTF-16 unit needs at most three bytes in UTF-8.
-        let mut buffer = vec![0u8; range.length.cast_unsigned() * 3 + 1];
-        let mut used: isize = 0;
-        CFStringGetBytes(
-            string,
-            range,
-            UTF8,
-            b'?',
-            0,
-            buffer.as_mut_ptr(),
-            buffer.len().cast_signed(),
-            &raw mut used,
-        );
-        CFRelease(string);
-        buffer.truncate(used.cast_unsigned());
-        String::from_utf8(buffer).ok()
-    }
+    platform::decode_legacy(bytes, encoding)
 }
 
 /// Detection result: guessed character set and confidence from 0 to 1.
@@ -156,6 +101,8 @@ mod tests {
     use super::*;
 
     /// Pins that DOS Latin 1 umlauts are recognized with confidence of at least 0.8 and decode correctly.
+    /// Not on Windows: libarchive converts legacy names there, so the app decodes none itself.
+    #[cfg(not(windows))]
     #[test]
     fn dos_umlauts_are_detected_with_high_confidence() {
         // "Übung.txt" in DOS Latin 1: Ü = 0x9A.

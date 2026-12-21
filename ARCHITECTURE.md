@@ -1,7 +1,10 @@
 # Architecture
 
-Unpackr is a single-binary macOS app: an egui window on the main thread, one worker thread that
-extracts archives, and the libarchive that ships with macOS doing the actual decoding.
+Unpackr is a single-binary app for macOS and Windows: an egui window on the main thread, one worker
+thread that extracts archives, and libarchive doing the actual decoding. On macOS that is the system
+libarchive; on Windows it is a copy built with vcpkg and linked statically (`build.rs`, `vcpkg.json`).
+The Windows version is built in CI but not released yet. Everything that differs per operating system
+sits in the platform layer (`platform.rs`); the rest of the code is shared.
 
 ## The path of an archive
 
@@ -23,6 +26,7 @@ Finder / drag & drop / CLI argument
 
 1. **Intake.** `main.rs` parses arguments, `finder_open.rs` receives files that Finder sends as
    Apple Events ("Open With", double-click, drop on the Dock icon). Both end in `App::add_archives`.
+   On Windows there are no Apple Events; files dropped on the exe arrive as arguments.
 2. **Queue.** `queue.rs` owns one worker thread. Jobs go in over a channel; progress, password and
    encoding prompts come back over another channel, answers go back over a third. The UI never blocks.
 3. **Job.** `extract.rs::run` checks the destination and, unless the folder mode is "never", creates a
@@ -31,7 +35,7 @@ Finder / drag & drop / CLI argument
    reveals the result in Finder.
 4. **Unpacking.** `unpacker.rs` walks the archive entry by entry. Every path it writes to or links
    from goes through `safe_paths.rs` first: `../` and absolute names are refused, symlinked folders on
-   the way are refused, and files are created with `O_EXCL`, so nothing existing is overwritten. The
+   the way are refused, and files are created with `O_EXCL` (`CREATE_NEW` on Windows), so nothing existing is overwritten. The
    tests `entries_cannot_escape_the_destination` and `hardlinks_cannot_escape_through_symlinks` pin
    this. Data is copied block by block, holes in sparse files stay holes. While it works, the
    unpacker also fills a `SafetyReport` (`safety.rs`): rewritten paths, symlinks pointing outside (judged
@@ -61,14 +65,21 @@ Finder / drag & drop / CLI argument
 | `unpacker/guard.rs` | Archive-bomb guard: logical size, regrowth and entry count prompts |
 | `unpacker/failures.rs` | User-facing error texts and the failed-entry prompt |
 | `unpacker/split.rs` | Joining plain split files (`.001`, `.002`) |
-| `libarchive.rs` | Thin safe wrapper around the system libarchive (`libarchive.2.dylib`) |
+| `libarchive.rs` | Thin safe wrapper around libarchive (system `libarchive.2.dylib` on macOS, static library on Windows) |
+| `libarchive/ffi.rs` | Raw libarchive declarations: constants, handle types and the `extern "C"` block |
+| `platform.rs` | Platform layer: re-exports `platform/macos.rs` or `platform/windows.rs` behind one set of functions |
+| `platform/macos.rs` | macOS: home and settings paths, Trash, Finder, quarantine flag, legacy character sets, path bytes |
+| `platform/windows.rs` | Windows: known folders, Recycle Bin, Explorer, `Zone.Identifier` stream, file identity, no-replace rename, wide paths |
+| `win_names.rs` | Windows-safe entry names: backslashes, drive letters, reserved device names, `:` streams. Pure functions, tested on every system, used only on Windows |
 | `safe_paths.rs` | Path sanitizing and no-overwrite file creation |
 | `safety.rs` | Safety report counters and summary line, archive-bomb limits, pure link and name checks, size text |
-| `placement.rs` | Temp folders, unique names, dates, Trash, Finder, quarantine flag |
+| `placement.rs` | Temp folders, unique names, dates, and the calls into the platform layer for Trash, Finder and the origin mark |
 | `formats.rs` | Supported formats, archive base names, multi-part volumes |
-| `encoding.rs` | File-name encodings via CoreFoundation, with a simple detector |
+| `encoding.rs` | File-name encodings (legacy sets via the platform layer, CoreFoundation on macOS; none on Windows), with a simple detector |
 | `settings.rs` | Settings, defaults and the `key=value` settings file |
+| `test_support.rs` | Helpers shared by the end-to-end tests of every platform |
 | `tests.rs` | End-to-end tests with real archives made by macOS tools |
+| `tests_windows.rs` | End-to-end tests of the Windows safety promises, archives made with Python and 7-Zip |
 
 ## Where to start
 
@@ -82,4 +93,5 @@ Finder / drag & drop / CLI argument
 ## Building and releasing
 
 See the README. In short: `cargo test --release`, `./make-dmg.sh`, and `./release.sh` to publish a
-new version through GitHub Actions.
+new version through GitHub Actions. The Windows job `release-windows` in `.github/workflows/ci.yml`
+is meant to add a ZIP with the exe to the same release. It has not run on a tag yet.

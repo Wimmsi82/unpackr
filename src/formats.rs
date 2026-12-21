@@ -32,7 +32,8 @@ pub const FORMATS: [Format; 44] = [
     format("LhA Archive", &["lha", "lzh"], true),
     format("CAB Archive", &["cab"], true),
     format("ISO Disk Image", &["iso"], true),
-    format("XAR Archive", &["xar", "xip", "pkg"], true),
+    // The Windows build links libarchive without libxml2, so it cannot read XAR.
+    format("XAR Archive", &["xar", "xip", "pkg"], cfg!(not(windows))),
     format("CPIO Archive", &["cpio", "cpgz"], true),
     format("Linux RPM Archive", &["rpm"], true),
     format("Deb Archive", &["deb"], true),
@@ -110,7 +111,21 @@ fn split_numbered_part(name: &str) -> Option<(&str, u32)> {
 
 /// Name for the folder or file created from the archive: the file name without its archive extension.
 /// Falls back to "Archive" if nothing is left.
+#[cfg(not(windows))]
 pub fn archive_base_name(path: &Path) -> String {
+    raw_archive_base_name(path)
+}
+
+/// Same as the macOS version, but the result also passes the Windows name rules. `unpacker/split.rs` and
+/// `extract.rs` use it without `sanitize`: `NUL.001` would otherwise become the device `NUL`, and an
+/// argument like `x.txt:s.001` an alternate data stream.
+#[cfg(windows)]
+pub fn archive_base_name(path: &Path) -> String {
+    crate::win_names::clean_part(&raw_archive_base_name(path)).unwrap_or_else(|| "Archive".to_string())
+}
+
+/// The base name before any platform hardening; "Archive" if nothing is left.
+fn raw_archive_base_name(path: &Path) -> String {
     let name = file_name_of(path);
     let lower = name.to_lowercase();
     let base = if let Some((stem, _)) = split_rar_part(&name) {
@@ -180,6 +195,13 @@ pub fn volume_paths(path: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A split part named like a device must not become that device name.
+    #[cfg(windows)]
+    #[test]
+    fn windows_base_name_avoids_device_names() {
+        assert_eq!(archive_base_name(Path::new("NUL.001")), "_NUL");
+    }
 
     /// Pins how archive extensions, tar wrappers and split suffixes are stripped from a name.
     #[test]

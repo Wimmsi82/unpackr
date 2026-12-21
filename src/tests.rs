@@ -1,135 +1,14 @@
 //! End-to-end tests of the whole extraction flow with real archives built by the macOS tools.
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::extract::ExtractRequest;
-use crate::queue::{Answer, JobState, Prompt, Queue};
+use crate::queue::{Answer, JobState, Prompt};
 use crate::safety::{ExpansionLimit, SafetyReport};
 use crate::settings::{FolderMode, Settings};
-
-/// How long a test job may run before the test fails as hanging.
-const JOB_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Fresh working folder per test with the subfolders `quelle` (source) and `ziel` (destination).
-fn workspace(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("unpackr-test-{}-{name}", std::process::id()));
-    let _ = fs::remove_dir_all(&root);
-    fs::create_dir_all(root.join("quelle")).unwrap();
-    fs::create_dir_all(root.join("ziel")).unwrap();
-    root
-}
-
-/// Runs a macOS command line tool in `directory` and fails the test if it exits non-zero.
-fn tool(program: &str, directory: &Path, arguments: &[&str]) {
-    let status = Command::new(program)
-        .current_dir(directory)
-        .args(arguments)
-        .output()
-        .unwrap();
-    assert!(
-        status.status.success(),
-        "{program} {arguments:?}: {}",
-        String::from_utf8_lossy(&status.stderr)
-    );
-}
-
-/// Default settings without revealing the result, so tests do not open Finder windows.
-fn quiet_settings() -> Settings {
-    // Tests must not open Finder windows.
-    Settings {
-        reveal_item: false,
-        ..Settings::default()
-    }
-}
-
-/// Runs one job through the queue and returns its final state. `answer` responds to prompts.
-fn run_job(
-    archive: PathBuf,
-    destination: PathBuf,
-    settings: Settings,
-    answer: impl FnMut(&Prompt) -> Answer,
-) -> JobState {
-    run_job_with_timeout(archive, destination, settings, answer, JOB_TIMEOUT)
-}
-
-/// Like [`run_job`] with a custom timeout. Panics if the job is still active when it expires.
-fn run_job_with_timeout(
-    archive: PathBuf,
-    destination: PathBuf,
-    settings: Settings,
-    answer: impl FnMut(&Prompt) -> Answer,
-    timeout: Duration,
-) -> JobState {
-    let request = ExtractRequest {
-        archive,
-        destination,
-        settings,
-        expansion_limit: ExpansionLimit::default(),
-    };
-    run_request(request, answer, timeout).0
-}
-
-/// Like [`run_job`], but also returns the safety report of a successful job.
-fn run_job_report(
-    archive: PathBuf,
-    destination: PathBuf,
-    settings: Settings,
-    answer: impl FnMut(&Prompt) -> Answer,
-) -> (JobState, Option<SafetyReport>) {
-    let request = ExtractRequest {
-        archive,
-        destination,
-        settings,
-        expansion_limit: ExpansionLimit::default(),
-    };
-    run_request(request, answer, JOB_TIMEOUT)
-}
-
-/// Runs one request through the queue until its job ends. Panics if it is still active after `timeout`.
-fn run_request(
-    request: ExtractRequest,
-    mut answer: impl FnMut(&Prompt) -> Answer,
-    timeout: Duration,
-) -> (JobState, Option<SafetyReport>) {
-    let mut queue = Queue::new(eframe::egui::Context::default());
-    queue.add(request);
-    let started = Instant::now();
-    loop {
-        queue.poll();
-        let job = &mut queue.jobs[0];
-        if let Some(prompt) = job.prompt.take() {
-            let id = job.id;
-            queue.answer(id, answer(&prompt));
-            continue;
-        }
-        if !job.is_active() {
-            let finished = queue.jobs.remove(0);
-            return (finished.state, finished.report);
-        }
-        assert!(started.elapsed() < timeout, "job hangs");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Prompt handler for tests where any prompt is a failure.
-fn no_prompt(_: &Prompt) -> Answer {
-    panic!("unexpected prompt")
-}
-
-/// Returns the result path of a cleanly finished job, panics on any other state.
-fn done_path(state: JobState) -> PathBuf {
-    match state {
-        JobState::Done {
-            path,
-            had_errors: false,
-        } => path,
-        JobState::Failed(message) => panic!("failed: {message}"),
-        _ => panic!("job did not finish cleanly"),
-    }
-}
+use crate::test_support::*;
 
 /// Pins that a single top-level item is extracted without a wrapping folder.
 #[test]
@@ -719,6 +598,7 @@ fn safety_report_counts_what_the_archive_tried() {
         refused_links: 1,
         executables: 1,
         special_skipped: 1,
+        skipped_symlinks: 0,
         written_bytes: 4 + 5 + 10,
     };
     assert_eq!(report, Some(expected));

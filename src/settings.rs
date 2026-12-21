@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use crate::placement;
+use crate::platform;
 
 /// Where files are extracted to. The numbers are the stored values and must not change.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -50,7 +50,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             destination_mode: DestinationMode::SameFolder,
-            destination_path: placement::desktop_dir(),
+            destination_path: platform::desktop_dir(),
             last_destination: None,
             folder_mode: FolderMode::OnlyIfMultiple,
             folder_date: FolderDate::Current,
@@ -63,11 +63,6 @@ impl Default for Settings {
     }
 }
 
-/// Location of the settings file inside the user's Application Support folder.
-fn settings_file() -> PathBuf {
-    placement::home_dir().join("Library/Application Support/Unpackr/settings.txt")
-}
-
 /// Path as text for the file, empty if unset.
 fn path_text(path: Option<&PathBuf>) -> String {
     path.map(|path| path.to_string_lossy().into_owned()).unwrap_or_default()
@@ -78,7 +73,7 @@ impl Settings {
     pub fn load() -> Settings {
         let mut settings = Settings::default();
         // A missing or unreadable file is normal on first launch, so it silently falls back to defaults.
-        let text = std::fs::read_to_string(settings_file()).unwrap_or_default();
+        let text = std::fs::read_to_string(platform::settings_file()).unwrap_or_default();
         for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
             settings.apply(key, value);
         }
@@ -142,7 +137,7 @@ impl Settings {
 
     /// Saves the settings. An error is printed to the console and the program keeps running.
     pub fn save(&self) {
-        let path = settings_file();
+        let path = platform::settings_file();
         let written = path
             .parent()
             .map(std::fs::create_dir_all)

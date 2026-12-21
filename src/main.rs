@@ -1,22 +1,32 @@
 //! Unpackr: extracts archives of many formats.
 //! Started with `--screenshot <file.png>` it saves a screenshot after 120 frames and exits.
 
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app;
 mod encoding;
 mod extract;
+#[cfg(target_os = "macos")]
 mod finder_open;
 mod formats;
 mod libarchive;
 mod placement;
+mod platform;
 mod queue;
 mod safe_paths;
 mod safety;
 mod settings;
 #[cfg(test)]
+mod test_support;
+#[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+mod tests_windows;
 mod ui_settings;
 mod ui_tasks;
 mod unpacker;
+#[cfg(any(windows, test))]
+mod win_names;
 
 use std::path::PathBuf;
 
@@ -56,8 +66,9 @@ fn parse_arguments() -> Arguments {
 /// Opens the window. Files passed in are queued immediately.
 /// With `--screenshot` the window takes no focus, so a check does not disturb work on the Mac.
 fn main() -> eframe::Result {
-    libarchive::use_utf8_locale();
+    platform::use_utf8_locale();
     // Must be registered before the event loop starts, because macOS delivers Finder files during launch.
+    #[cfg(target_os = "macos")]
     finder_open::install();
     let arguments = parse_arguments();
     let checking = arguments.screenshot.is_some();
@@ -68,6 +79,8 @@ fn main() -> eframe::Result {
     if checking {
         viewport = viewport.with_active(false);
     }
+    // Only the macOS branch below mutates the options.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()

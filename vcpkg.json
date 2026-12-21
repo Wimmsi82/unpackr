@@ -1,0 +1,10 @@
+{
+  "builtin-baseline": "c36b16e186507d561b18f6034d98639ec123cfda",
+  "dependencies": [
+    {
+      "name": "libarchive",
+      "default-features": false,
+      "features": ["bzip2", "lz4", "lzma", "zstd"]
+    }
+  ]
+}

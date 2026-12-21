@@ -3,6 +3,7 @@
 use eframe::egui::{self, RichText};
 
 use crate::app::App;
+#[cfg(not(windows))]
 use crate::encoding;
 use crate::formats::FORMATS;
 use crate::settings::{DestinationMode, FolderDate, FolderMode};
@@ -10,8 +11,25 @@ use crate::settings::{DestinationMode, FolderDate, FolderMode};
 /// Vertical space between settings sections.
 const SECTION_GAP: f32 = 12.0;
 /// Bounds of the detection threshold in percent.
+#[cfg(not(windows))]
 const MIN_THRESHOLD: u8 = 0;
+#[cfg(not(windows))]
 const MAX_THRESHOLD: u8 = 100;
+/// Label of the "show the result" option.
+#[cfg(not(windows))]
+const REVEAL_LABEL: &str = "Show extracted items in Finder";
+#[cfg(windows)]
+const REVEAL_LABEL: &str = "Show extracted items in Explorer";
+/// Label of the per-job button that shows the result; the text differs from `REVEAL_LABEL`, so it needs its own constant.
+#[cfg(not(windows))]
+pub const REVEAL_BUTTON_LABEL: &str = "Show in Finder";
+#[cfg(windows)]
+pub const REVEAL_BUTTON_LABEL: &str = "Show in Explorer";
+/// Label of the "dispose of the archive" option.
+#[cfg(not(windows))]
+const TRASH_LABEL: &str = "Move archive to Trash";
+#[cfg(windows)]
+const TRASH_LABEL: &str = "Move archive to Recycle Bin";
 
 /// "Formats" tab: all known formats and whether Unpackr can extract them.
 pub fn show_formats(ui: &mut egui::Ui) {
@@ -125,12 +143,19 @@ pub fn show_extraction(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(SECTION_GAP);
 
         ui.label("After successful extraction:");
-        ui.checkbox(&mut settings.reveal_item, "Show extracted items in Finder");
-        ui.checkbox(&mut settings.trash_archive, "Move archive to Trash");
+        ui.checkbox(&mut settings.reveal_item, REVEAL_LABEL);
+        ui.checkbox(&mut settings.trash_archive, TRASH_LABEL);
     });
 }
 
+/// "Advanced" tab on Windows: only a note, because libarchive already returns UTF-8 names there.
+#[cfg(windows)]
+pub fn show_advanced(_app: &mut App, ui: &mut egui::Ui) {
+    ui.label("File names are decoded by Windows. A legacy character encoding cannot be chosen on this platform.");
+}
+
 /// "Advanced" tab: file name encoding and the threshold for automatic detection.
+#[cfg(not(windows))]
 pub fn show_advanced(app: &mut App, ui: &mut egui::Ui) {
     let settings = &mut app.settings;
     ui.label("Character encoding of file names:");

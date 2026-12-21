@@ -2,7 +2,7 @@
 
 # Unpackr
 
-A small, fast archive extractor for macOS, written in Rust.
+A small, fast archive extractor for macOS and Windows, written in Rust. The Windows version is built but not released yet, see [Windows](#windows).
 Drop an archive on the window (or use "Open With" in Finder) and Unpackr extracts it next to the original.
 
 <p align="center"><img src="docs/screenshot.png" width="600" alt="Unpackr window with two finished jobs and their safety reports"></p>
@@ -23,7 +23,8 @@ xattr -dr com.apple.quarantine /Applications/Unpackr.app
 
 ZIP (including password-protected ZIP), 7z, TAR, TAR.GZ / TGZ, TAR.BZ2, TAR.XZ, GZ, BZ2, XZ, RAR, RAR5,
 CAB, ISO 9660, XAR, LHA/LZH, CPIO, AR, WARC, and split archives (`.001`, `.z01`, ...).
-Extraction is done by the libarchive that ships with macOS.
+Extraction is done by libarchive: the one that ships with macOS, or on Windows a copy built with vcpkg and linked statically.
+On Windows, XAR is not available.
 
 Not yet supported: password-protected 7z and RAR, StuffIt, ACE, ARJ, and other legacy formats.
 
@@ -56,15 +57,45 @@ sparse files count. An archive with more than a million entries triggers the sam
 ## Safety
 
 - Unpackr never writes outside the destination because of `../`, absolute paths, symlinks or hard links in
-  the archive. Tests pin each case. Symlinks that point outside are created as stored and reported.
+  the archive. Tests pin each case. Symlinks that point outside are created as stored and reported. On Windows, symlinks are not created at all.
 - Existing files are never overwritten; name clashes get a `-1`, `-2` suffix.
 - A partly written file is deleted instead of left behind.
-- The macOS quarantine flag of the archive is carried over to extracted files.
+- The macOS quarantine flag of the archive is carried over to extracted files. On Windows the `Zone.Identifier` stream of the archive takes that role.
 - setuid, setgid and sticky bits from the archive are dropped.
+
+## Windows
+
+Status: the Windows version is built in CI but **has not been released**. No release contains it yet, so there is no
+download. Once one does, it will be a ZIP with `Unpackr.exe` and the license texts of the bundled C libraries. One file, no installer,
+x64 only.
+
+**Untested on real Windows.** The maintainer has no Windows machine. The Windows version passes its automated tests
+on GitHub's Windows runner, but nobody has started the exe and used the window by hand. Expect rough edges. If you try
+it, please open an issue and say what worked and what did not.
+
+- The exe is not signed. SmartScreen will warn on the first start ("Windows protected your PC"). Choose **More info**, then **Run anyway**.
+- Symlinks in an archive are skipped and counted in the safety report ("symlinks skipped"). Hard links inside the archive still work.
+- Names are rewritten so they stay valid and inside the destination: `\` counts as a path separator, `:` becomes `_`
+  (so a drive letter such as `C:` turns into `C_`), and reserved names such as `NUL` or `con.txt` get a `_` prefix. The report counts these as rewritten paths.
+- Unix permissions do not exist on Windows. Files with an executable extension (such as `.exe`, `.bat`, `.ps1`) count as executables in the report.
+- The character encoding for old archives cannot be chosen. Windows decodes the names (the Advanced tab says so).
+- "Move archive to Recycle Bin" is set up to ask before it deletes for good on drives without a Recycle Bin (network shares, USB sticks), not to delete silently. That has not been checked by hand yet. It is not a promise that Unpackr never deletes for good.
+- Files are passed as arguments: drag them onto the window or onto the exe, or use the file dialog. There is no "Open With" registration.
+- Unpackr does not look into file contents. Shortcut and library files in an extracted folder (for example `.url`, `.library-ms`,
+  `desktop.ini`) can point to a network path, and Explorer may contact that server when it shows the folder. Be careful with
+  extracted folders from sources you do not trust.
+
+Build on Windows (Rust stable, MSVC toolchain and vcpkg installed). The manifest `vcpkg.json` pins the libarchive port:
+
+```powershell
+vcpkg install --triplet x64-windows-static --x-install-root vcpkg_installed
+$env:UNPACKR_LIB_DIR = "$PWD\vcpkg_installed\x64-windows-static\lib"
+cargo build --release
+```
 
 ## Build
 
-Requires Rust (stable) and macOS. For a tour of the code, start with [ARCHITECTURE.md](ARCHITECTURE.md).
+Requires Rust (stable). On macOS you also need the system libarchive; for Windows see above. For a tour of the code, start with [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ```bash
 cargo test --release
@@ -93,12 +124,14 @@ Every release gets a new version number; tags are never moved. From a clean work
 ```
 
 GitHub Actions then builds a universal binary (Apple silicon and Intel), packs the DMG and
-publishes it as a GitHub release.
+publishes it as a GitHub release. A second job, `release-windows`, is meant to add the Windows ZIP to the same
+release. It has not run on a tag yet, so that upload is untested.
 
 ## Status
 
-macOS only for now. A Windows build is planned.
+macOS is released. The Windows version is built in CI, has never been run by hand on a real Windows machine (see [Windows](#windows)) and is not released.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Unpackr links against the system libarchive (BSD 2-Clause).
+MIT, see [LICENSE](LICENSE). Unpackr links against the system libarchive on macOS (BSD 2-Clause). The Windows build links libarchive and its
+compression libraries statically; their license texts go into `THIRD-PARTY-LICENSES.txt` next to the exe.
