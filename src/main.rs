@@ -20,6 +20,8 @@ mod settings;
 mod test_support;
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(test)]
+mod tests_lost_files;
 #[cfg(all(test, windows))]
 mod tests_windows;
 mod ui_settings;

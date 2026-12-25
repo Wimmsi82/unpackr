@@ -203,15 +203,26 @@ pub fn identity(path: &Path) -> io::Result<(u64, u64)> {
         .access_mode(0)
         .custom_flags(OPEN_ITEM_ITSELF)
         .open(path)?;
+    file_identity(&file)
+}
+
+/// Identity of an open file, comparable with [`identity`].
+pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data and all-zero is valid.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: the handle stays open until `file` drops after the call, and `info` is a valid out-pointer.
+    // SAFETY: `file` keeps the handle open during the call, and `info` is a valid out-pointer.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &raw mut info) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
     let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Ok((u64::from(info.dwVolumeSerialNumber), index))
+}
+
+/// Opens an existing file for writing without emptying it. A link is opened itself instead of being followed, so
+/// its identity never matches a file the job created.
+pub fn open_for_writing(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).custom_flags(OPEN_ITEM_ITSELF).open(path)
 }
 
 /// Always `None` on Windows. libarchive already hands names over as UTF-8 here, so the raw bytes that a

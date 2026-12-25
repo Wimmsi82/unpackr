@@ -37,6 +37,34 @@ impl Unpacker<'_> {
         ExtractError::Failed(text)
     }
 
+    /// Handles a read error that ends the archive early, for example a truncated file. What is on disk is intact, so
+    /// the user decides whether to keep it; if there is nothing to keep, the job fails. No question if the user
+    /// has just accepted this damage (`already_reported`: the content of the last entry failed too) or chose
+    /// "apply to all" before.
+    pub(super) fn reading_failed(
+        &mut self,
+        message: &str,
+        already_reported: bool,
+        link: &JobLink,
+    ) -> Result<(), ExtractError> {
+        let nothing_to_keep = self.created.names().next().is_none();
+        if nothing_to_keep || unsupported_encryption(message) {
+            return Err(self.fatal(message, self.report.entries == 0));
+        }
+        self.had_errors = true;
+        if already_reported || self.ignore_errors {
+            return Ok(());
+        }
+        let text = format!(
+            "“{}” is damaged and cannot be read any further: {message}. Continue to keep the items extracted so far.",
+            self.archive_name()
+        );
+        match link.ask(Prompt::EntryError { message: text }) {
+            Answer::Continue { .. } => Ok(()),
+            _ => Err(ExtractError::Cancelled),
+        }
+    }
+
     /// Handles a failed entry: unsupported encryption aborts the job; other errors are counted and, unless
     /// "apply to all" was chosen, the user decides whether to continue.
     pub(super) fn entry_failed(&mut self, relative: &Path, message: &str, link: &JobLink) -> Result<(), ExtractError> {

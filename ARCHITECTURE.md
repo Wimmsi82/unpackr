@@ -37,7 +37,9 @@ Finder / drag & drop / CLI argument
    from goes through `safe_paths.rs` first: `../` and absolute names are refused, symlinked folders on
    the way are refused, and files are created with `O_EXCL` (`CREATE_NEW` on Windows), so nothing existing is overwritten. The
    tests `entries_cannot_escape_the_destination` and `hardlinks_cannot_escape_through_symlinks` pin
-   this. Data is copied block by block, holes in sparse files stay holes. While it works, the
+   this. Data is copied block by block, holes in sparse files stay holes. Hard links
+   that carry the file content themselves (cpio "newc") are filled after linking. If a damaged archive cannot be
+   read any further, the user can keep the items extracted so far. While it works, the
    unpacker also fills a `SafetyReport` (`safety.rs`): rewritten paths, symlinks pointing outside (judged
    with `canonicalize` after the last entry, so link chains count), hard links refused by policy,
    executables and skipped special files. The archive bomb guard (`unpacker/guard.rs`) asks when the
@@ -79,6 +81,7 @@ Finder / drag & drop / CLI argument
 | `settings.rs` | Settings, defaults and the `key=value` settings file |
 | `test_support.rs` | Helpers shared by the end-to-end tests of every platform |
 | `tests.rs` | End-to-end tests with real archives made by macOS tools |
+| `tests_lost_files.rs` | End-to-end tests against losing files, on every platform, archives built byte by byte |
 | `tests_windows.rs` | End-to-end tests of the Windows safety promises, archives made with Python and 7-Zip |
 
 ## Where to start
