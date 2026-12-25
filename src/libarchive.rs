@@ -72,6 +72,8 @@ pub struct EntryInfo {
     pub modified: Option<i64>,
     /// Target of a symlink or hardlink.
     pub link_target: Option<Vec<u8>>,
+    /// Declared size of the content in bytes, 0 if unknown. Hardlinks usually carry none.
+    pub content_size: u64,
 }
 
 /// Result of `next_block`: a chunk of data, or the end of the entry with the file's full length.
@@ -99,6 +101,8 @@ struct PassphraseState<'a> {
 /// An open archive. Entries arrive in order through `next_entry`.
 pub struct ArchiveReader<'a> {
     raw: *mut RawArchive,
+    // Set when reading the content of the current entry failed.
+    content_failed: bool,
     // libarchive keeps a pointer to this state, so it must live as long as the archive.
     _passphrase: Box<PassphraseState<'a>>,
 }
@@ -191,6 +195,7 @@ impl<'a> ArchiveReader<'a> {
         // From here on `Drop` frees the handle, also on the early error return below.
         let reader = ArchiveReader {
             raw,
+            content_failed: false,
             _passphrase: passphrase,
         };
         let code = open_volumes(raw, volumes)?;
@@ -211,7 +216,10 @@ impl<'a> ArchiveReader<'a> {
                 // Try again; the retry cap is the loop bound.
                 ARCHIVE_RETRY => {}
                 // SAFETY: on OK or WARN libarchive has set `entry` to a header valid until the next read call.
-                ARCHIVE_OK | ARCHIVE_WARN => return Ok(Some(unsafe { describe(entry) })),
+                ARCHIVE_OK | ARCHIVE_WARN => {
+                    self.content_failed = false;
+                    return Ok(Some(unsafe { describe(entry) }));
+                }
                 _ => return Err(self.last_error()),
             }
         }
@@ -252,7 +260,13 @@ impl<'a> ArchiveReader<'a> {
                 _ => break,
             }
         }
+        self.content_failed = true;
         Err(self.last_error())
+    }
+
+    /// True if the content of the latest entry could not be read completely.
+    pub fn content_failed(&self) -> bool {
+        self.content_failed
     }
 
     /// True if libarchive recognized no archive format and just passes the file through.
@@ -338,5 +352,6 @@ unsafe fn describe(entry: *mut RawEntry) -> EntryInfo {
         permissions: u32::from(archive_entry_perm(entry)),
         modified,
         link_target,
+        content_size: u64::try_from(archive_entry_size(entry)).unwrap_or(0),
     }
 }

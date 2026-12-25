@@ -8,7 +8,7 @@ mod names;
 mod split;
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ use crate::safe_paths;
 use crate::safety::{self, ExpansionLimit, SafetyReport};
 use crate::settings::Settings;
 use guard::BombState;
-use links::{CreatedItems, CreatedLink, LinkFailure};
+use links::{CreatedItems, CreatedLink, LinkFailure, LinkSources};
 
 // Buffer for joining split files and for writing extracted data.
 const COPY_BUFFER_SIZE: usize = 1024 * 1024;
@@ -69,6 +69,8 @@ pub struct Unpacker<'a> {
     created_links: Vec<CreatedLink>,
     // The top-level items this job really created, with their identity; see `links.rs`.
     created: CreatedItems,
+    // Where files ended up and which are still empty, for the hard links that point at them.
+    link_sources: LinkSources,
 }
 
 /// Builds the password callback for libarchive. It asks the user through `link`; `refused` is set when the
@@ -123,6 +125,7 @@ impl<'a> Unpacker<'a> {
             bomb: BombState::default(),
             created_links: Vec::new(),
             created: CreatedItems::default(),
+            link_sources: LinkSources::default(),
         }
     }
 
@@ -150,7 +153,10 @@ impl<'a> Unpacker<'a> {
                 Ok(None) => break,
                 // After the user declined the password, libarchive reports a read error; treat it as a cancel.
                 Err(_) if refused.get() => return Err(ExtractError::Cancelled),
-                Err(message) => return Err(self.fatal(&message, first)),
+                Err(message) => {
+                    self.reading_failed(&message, reader.content_failed(), link)?;
+                    break;
+                }
             };
             // Only the first entry decides these cases: a plain file is no archive, a plain split is joined.
             if first && self.is_plain_file(&reader) {
@@ -184,13 +190,12 @@ impl<'a> Unpacker<'a> {
 
     /// Hands the collected results over to the caller.
     fn into_summary(self) -> Summary {
-        // Renamed duplicates (`a 2.txt`) were created too, but only the mapped names count as top-level items.
-        let mapped: HashSet<&String> = self.renamed.values().collect();
+        // Every created item counts, also a duplicate that got a free name (`a-1.txt`). An item missing here would
+        // be deleted together with the temporary folder.
         let top_level = self
             .created
             .names()
             .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| mapped.contains(name))
             .collect();
         Summary {
             top_level,
@@ -228,7 +233,8 @@ impl<'a> Unpacker<'a> {
             EntryKind::File => self.write_file(reader, entry, relative, link),
             EntryKind::Symlink => self.make_symlink(entry, relative).map_err(described),
             EntryKind::Hardlink => match self.make_hardlink(entry, relative) {
-                Ok(()) => Ok(()),
+                Ok(path) if entry.content_size > 0 => self.fill_hardlink(reader, entry, &path, link),
+                Ok(_) => Ok(()),
                 // Only policy refusals are findings; a missing source or a full disk is an ordinary error.
                 Err(LinkFailure::Refused(message)) => {
                     self.report.refused_links += 1;
@@ -263,28 +269,43 @@ impl<'a> Unpacker<'a> {
         let wanted = self.create_parent(relative).map_err(|error| error.to_string())?;
         let (file, path) = safe_paths::create_new_file(&wanted).map_err(|error| error.to_string())?;
         self.note_created(&path);
-        let mut output = io::BufWriter::with_capacity(COPY_BUFFER_SIZE, file);
         let item = relative.to_string_lossy();
-        let written_before = self.report.written_bytes;
-        let copied = self.copy_blocks(reader, &mut output, &item, link);
-        let file = copied.and_then(|()| {
-            output
-                .into_inner()
-                .map_err(|error| format!("Write failed: {}", error.error()))
-        });
-        let file = match file {
+        let file = match self.fill_file(reader, file, &item, link) {
             Ok(file) => file,
             Err(message) => {
                 // A half-written file looks like a complete one and would be a trap.
                 let _ = fs::remove_file(&path);
                 self.forget_created(&path);
-                self.report.written_bytes = written_before;
                 return Err(message);
             }
         };
         self.report.executables += u64::from(safety::is_executable(entry.permissions, &item));
         self.finish_file(&file, &path, entry);
+        self.link_sources.record_file(relative, &path, &file);
         Ok(())
+    }
+
+    /// Writes the content of the current entry into the empty `file` and returns the file. On failure the caller
+    /// has to deal with the partial content; the report does not count it.
+    fn fill_file(
+        &mut self,
+        reader: &mut ArchiveReader,
+        file: File,
+        item: &str,
+        link: &JobLink,
+    ) -> Result<File, String> {
+        let mut output = io::BufWriter::with_capacity(COPY_BUFFER_SIZE, file);
+        let written_before = self.report.written_bytes;
+        let copied = self.copy_blocks(reader, &mut output, item, link);
+        let written = copied.and_then(|()| {
+            output
+                .into_inner()
+                .map_err(|error| format!("Write failed: {}", error.error()))
+        });
+        if written.is_err() {
+            self.report.written_bytes = written_before;
+        }
+        written
     }
 
     /// Writes the blocks of the current entry at their positions. Gaps stay zeros and the final length is correct.

@@ -2,11 +2,11 @@
 //! legacy character sets via CoreFoundation and the libarchive locale and path bytes.
 
 use std::ffi::{c_void, CString, OsStr};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::encoding::UTF8;
@@ -144,6 +144,17 @@ pub fn set_folder_mode(path: &Path, mode: u32) -> io::Result<()> {
 pub fn identity(path: &Path) -> io::Result<(u64, u64)> {
     let metadata = fs::symlink_metadata(path)?;
     Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Identity of an open file, comparable with [`identity`].
+pub fn file_identity(file: &File) -> io::Result<(u64, u64)> {
+    let metadata = file.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Opens an existing file for writing without emptying it. Fails if `path` is a symlink.
+pub fn open_for_writing(path: &Path) -> io::Result<File> {
+    OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW).open(path)
 }
 
 /// Creates a symlink at `path` whose target is stored unchanged.

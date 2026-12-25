@@ -157,3 +157,26 @@ pub(crate) fn done_path(state: JobState) -> PathBuf {
         _ => panic!("job did not finish cleanly"),
     }
 }
+
+/// A 512-byte ustar header with checksum. `kind` is the type flag byte (e.g. `b'0'` for a regular file).
+pub(crate) fn tar_header(name: &str, size: usize, kind: u8) -> Vec<u8> {
+    let mut header = vec![0u8; 512];
+    header[..name.len()].copy_from_slice(name.as_bytes());
+    header[100..108].copy_from_slice(b"0000644\0");
+    header[108..116].copy_from_slice(b"0000000\0");
+    header[116..124].copy_from_slice(b"0000000\0");
+    header[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+    header[136..148].copy_from_slice(b"00000000000\0");
+    header[156] = kind;
+    header[257..263].copy_from_slice(b"ustar\0");
+    header[263..265].copy_from_slice(b"00");
+    header[148..156].copy_from_slice(b"        ");
+    let sum: u32 = header.iter().map(|&byte| byte as u32).sum();
+    header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    header
+}
+
+/// Zero-pads the data to a multiple of the 512-byte tar block size.
+pub(crate) fn pad_to_block(data: &mut Vec<u8>) {
+    data.resize(data.len().div_ceil(512) * 512, 0);
+}

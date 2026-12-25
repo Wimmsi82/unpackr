@@ -1,15 +1,15 @@
 //! Symlinks and hard links of an archive, the check of where the symlinks really lead once everything is
 //! on disk, and the removal of a job's items after the user stopped a suspected archive bomb.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
 use super::Unpacker;
 use crate::extract::ExtractError;
-use crate::libarchive::EntryInfo;
+use crate::libarchive::{ArchiveReader, EntryInfo};
 use crate::placement;
 use crate::platform;
 use crate::queue::JobLink;
@@ -91,6 +91,46 @@ impl CreatedItems {
     }
 }
 
+/// What later hard links need to know about the files this job wrote.
+#[derive(Default)]
+pub(super) struct LinkSources {
+    /// Entry path to the path really used, only for files that had to get another name. The latest one wins, as
+    /// a hard link refers to the version stored before it.
+    renamed: HashMap<PathBuf, PathBuf>,
+    /// Identities (see `platform::file_identity`) of the files this job created without content.
+    empty: HashSet<(u64, u64)>,
+}
+
+impl LinkSources {
+    /// Remembers a finished file: the entry path `relative` was written to `path`.
+    pub(super) fn record_file(&mut self, relative: &Path, path: &Path, file: &File) {
+        self.record_name(relative, path);
+        if file.metadata().is_ok_and(|metadata| metadata.len() == 0) {
+            if let Ok(identity) = platform::file_identity(file) {
+                self.empty.insert(identity);
+            }
+        }
+    }
+
+    /// Remembers the name on disk if it differs from the one the entry asked for.
+    fn record_name(&mut self, relative: &Path, path: &Path) {
+        if let Some(name) = path.file_name().filter(|name| Some(*name) != relative.file_name()) {
+            self.renamed
+                .insert(relative.to_path_buf(), relative.with_file_name(name));
+        }
+    }
+
+    /// Where the file of the entry path `relative` really is.
+    fn locate(&self, relative: PathBuf) -> PathBuf {
+        self.renamed.get(&relative).cloned().unwrap_or(relative)
+    }
+
+    /// True if `file` is one that this job created without content.
+    fn is_own_empty_file(&self, file: &File) -> bool {
+        platform::file_identity(file).is_ok_and(|identity| self.empty.contains(&identity))
+    }
+}
+
 /// Why a hard link was not created.
 pub(super) enum LinkFailure {
     /// Refused on purpose: the target is behind a symlink, is not a regular file, or leaves the archive.
@@ -141,8 +181,8 @@ impl Unpacker<'_> {
         Ok(())
     }
 
-    /// Creates a hardlink. Hardlinks point to an already extracted file of the same archive.
-    pub(super) fn make_hardlink(&mut self, entry: &EntryInfo, relative: &Path) -> Result<(), LinkFailure> {
+    /// Creates a hardlink and returns its path. Hardlinks point to an already extracted file of the same archive.
+    pub(super) fn make_hardlink(&mut self, entry: &EntryInfo, relative: &Path) -> Result<PathBuf, LinkFailure> {
         let raw = link_target(entry)?;
         // Decoded like entry names, so a target maps to the same name as the entry it points at. Asking here
         // would prompt a second time; an undecided target falls back to lossy UTF-8.
@@ -155,6 +195,7 @@ impl Unpacker<'_> {
         };
         self.note_rewritten(&target);
         let mapped = self.map_top_level(&sanitized);
+        let mapped = self.link_sources.locate(mapped);
         // `existing_in_parent` checks every folder on the way without creating any. A plain `join` would let an
         // earlier symlink entry (`door -> ~/.ssh`) route the link to a file outside the work folder.
         let source = match safe_paths::existing_in_parent(self.root, &mapped) {
@@ -170,7 +211,61 @@ impl Unpacker<'_> {
         let path = placement::unique_path(&self.create_parent(relative)?);
         fs::hard_link(source, &path)?;
         self.note_created(&path);
-        Ok(())
+        self.link_sources.record_name(relative, &path);
+        Ok(path)
+    }
+
+    /// Writes the content that came with a hardlink entry. In "newc" cpio archives only the last link of a file
+    /// carries it, so the file and all its links are still empty at this point. If the content cannot be
+    /// written, the link is removed again.
+    pub(super) fn fill_hardlink(
+        &mut self,
+        reader: &mut ArchiveReader,
+        entry: &EntryInfo,
+        path: &Path,
+        link: &JobLink,
+    ) -> Result<(), String> {
+        let filled = self.fill_linked_file(reader, entry, path, link);
+        if filled.is_err() {
+            let _ = fs::remove_file(path);
+            self.forget_created(path);
+        }
+        filled
+    }
+
+    /// Fills the file behind the hardlink at `path`. Only an empty file that this job created is written to; a file
+    /// that already has content of the declared size is left alone, because the entry just repeats it.
+    fn fill_linked_file(
+        &mut self,
+        reader: &mut ArchiveReader,
+        entry: &EntryInfo,
+        path: &Path,
+        link: &JobLink,
+    ) -> Result<(), String> {
+        let described = |error: io::Error| error.to_string();
+        // The link was just created, but another program could have swapped it for a symlink since.
+        let file = platform::open_for_writing(path).map_err(described)?;
+        let length = file.metadata().map_err(described)?.len();
+        if length == entry.content_size {
+            return Ok(());
+        }
+        // Checked on the open file: the name could belong to a file the user made in the meantime.
+        if length > 0 || !self.link_sources.is_own_empty_file(&file) {
+            return Err("Link content does not match the file it points to".to_string());
+        }
+        let shared = file.try_clone().map_err(described)?;
+        let item = path.strip_prefix(self.root).unwrap_or(path).to_string_lossy();
+        match self.fill_file(reader, file, &item, link) {
+            Ok(file) => {
+                self.finish_file(&file, path, entry);
+                Ok(())
+            }
+            Err(message) => {
+                // The other links share the partial content; empty is recognizably broken, half a file is not.
+                let _ = shared.set_len(0);
+                Err(format!("{message} (other links to this file stay empty)"))
+            }
+        }
     }
 
     /// Counts the symlinks of this job that lead outside the items it created. Runs after the last entry, so
